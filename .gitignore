@@ -1,0 +1,38 @@
+# C++ / CMake / Native Kernel
+build/
+cmake-build-*/
+out/
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.dll
+*.pyd
+*.so
+*.dylib
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+
+# Frontend / Node / Tauri
+node_modules/
+apps/desktop/dist/
+apps/desktop/src-tauri/target/
+
+# Local Hermetic Runtimes & Temp Caches
+runtime/
+.cache/
+.zig-cache/
+*.log
+*.tmp
+
+# OS / IDE
+.DS_Store
+Thumbs.db
