@@ -197,14 +197,19 @@ class FCLBroadphaseEngine:
         frames: list[SweepFrame],
         *,
         clearance_eps_mm: float = 0.25,
-        substeps_per_segment: int = 2,
+        substeps_per_segment: int = 3,
     ) -> list[BroadphaseCandidate]:
-        """Sweep 0% -> 100% trajectory (including sub-step CCD interpolation) to capture swept collisions."""
+        """Sweep 0% -> 100% trajectory (with multi-substep interpolation) to capture swept collisions.
+
+        For each pair that hits `bvh_colliding=True` across multiple frames, retains up to 3
+        representative colliding samples (first, middle, last hit) so an initial grazing mesh
+        touch cannot mask a deeper solid penetration later in the travel!
+        """
         if not frames:
             return []
 
-        # Track worst (smallest distance) candidate per pair across entire trajectory
-        worst_by_pair: dict[tuple[str, str], BroadphaseCandidate] = {}
+        colliding_by_pair: dict[tuple[str, str], list[BroadphaseCandidate]] = {}
+        closest_clear_by_pair: dict[tuple[str, str], BroadphaseCandidate] = {}
 
         def _scan_pose_map(
             pose_map: dict[str, Transform3D], frame_idx: int, frac: float
@@ -226,11 +231,12 @@ class FCLBroadphaseEngine:
                     pose_a=pose_map.get(h.instance_a_id),
                     pose_b=pose_map.get(h.instance_b_id),
                 )
-                prev = worst_by_pair.get(pair)
-                if prev is None or (annotated.bvh_colliding and not prev.bvh_colliding) or (
-                    not prev.bvh_colliding and annotated.bvh_distance_mm < prev.bvh_distance_mm
-                ):
-                    worst_by_pair[pair] = annotated
+                if annotated.bvh_colliding:
+                    colliding_by_pair.setdefault(pair, []).append(annotated)
+                else:
+                    prev = closest_clear_by_pair.get(pair)
+                    if prev is None or annotated.bvh_distance_mm < prev.bvh_distance_mm:
+                        closest_clear_by_pair[pair] = annotated
 
         for idx, frame in enumerate(frames):
             _scan_pose_map(frame.poses, frame.step_index, frame.fraction)
@@ -246,8 +252,20 @@ class FCLBroadphaseEngine:
                     interp_frac = frame.fraction + (nxt.fraction - frame.fraction) * alpha
                     _scan_pose_map(interp_poses, frame.step_index, interp_frac)
 
+        selected: list[BroadphaseCandidate] = []
+        for pair, hits in colliding_by_pair.items():
+            if len(hits) <= 3:
+                selected.extend(hits)
+            else:
+                # Representative first, middle (typically peak overlap), and last colliding frames
+                selected.extend([hits[0], hits[len(hits) // 2], hits[-1]])
+
+        for pair, cand in closest_clear_by_pair.items():
+            if pair not in colliding_by_pair:
+                selected.append(cand)
+
         return sorted(
-            worst_by_pair.values(),
+            selected,
             key=lambda c: (0 if c.bvh_colliding else 1, c.bvh_distance_mm, c.instance_a_id, c.instance_b_id),
         )
 
@@ -288,8 +306,7 @@ class FCLBroadphaseEngine:
 
         col_req = fcl.CollisionRequest(num_max_contacts=1, enable_contact=True)
         n_steps = max(2, int(steps))
-        hits: list[CorridorStepHit] = []
-        seen_blockers: set[str] = set()
+        hits_by_blocker: dict[str, list[CorridorStepHit]] = {}
 
         for s_idx in range(n_steps):
             frac = s_idx / (n_steps - 1)
@@ -298,7 +315,7 @@ class FCLBroadphaseEngine:
             moving_obj = fcl.CollisionObject(moving_bvh, fcl.Transform(base_r, shifted_p))
 
             for other_id, other_obj in objs.items():
-                if other_id in ignored or other_id in seen_blockers:
+                if other_id in ignored:
                     continue
                 col_res = fcl.CollisionResult()
                 fcl.collide(moving_obj, other_obj, col_req, col_res)
@@ -307,7 +324,7 @@ class FCLBroadphaseEngine:
                     if col_res.contacts:
                         pos = col_res.contacts[0].pos
                         pt = (float(pos[0]), float(pos[1]), float(pos[2]))
-                    hits.append(
+                    hits_by_blocker.setdefault(other_id, []).append(
                         CorridorStepHit(
                             distance_along_axis_mm=d_mm,
                             blocking_instance_id=other_id,
@@ -315,6 +332,16 @@ class FCLBroadphaseEngine:
                             witness_point_mm=pt,
                         )
                     )
-                    seen_blockers.add(other_id)
 
-        return hits
+        # Retain up to 3 representative colliding depths (first, middle, last) per blocker so a
+        # grazing tessellation touch at the first step cannot mask deeper solid penetration!
+        representative_hits: list[CorridorStepHit] = []
+        for blocker_hits in hits_by_blocker.values():
+            if len(blocker_hits) <= 3:
+                representative_hits.extend(blocker_hits)
+            else:
+                representative_hits.extend(
+                    [blocker_hits[0], blocker_hits[len(blocker_hits) // 2], blocker_hits[-1]]
+                )
+        representative_hits.sort(key=lambda h: (h.distance_along_axis_mm, h.blocking_instance_id))
+        return representative_hits

@@ -311,17 +311,22 @@ def evaluate_motor_envelope(
         )
     if longest_overload > motor.allowed_overload_duration_s + 1e-9:
         diagnostics.append(
-            f"WARNING: Contiguous overload duration {longest_overload:.3f}s exceeds allowed {motor.allowed_overload_duration_s:.2f}s"
+            f"FAIL: Contiguous overload duration {longest_overload:.3f}s exceeds allowed {motor.allowed_overload_duration_s:.2f}s"
         )
     if max_regen > 5.0:
         diagnostics.append(
             f"INFO: Regenerative braking peak {max_regen:.1f} W detected during deceleration"
         )
 
-    if speed_violations > 0 or peak_violations > 0 or rms_torque > c_lim_rms + 1e-9:
+    if (
+        speed_violations > 0
+        or peak_violations > 0
+        or rms_torque > c_lim_rms + 1e-9
+        or longest_overload > motor.allowed_overload_duration_s + 1e-9
+    ):
         status = "fail"
         passed = False
-    elif longest_overload > motor.allowed_overload_duration_s + 1e-9 or rms_util_pct > 85.0:
+    elif rms_util_pct > 85.0:
         status = "warning"
         passed = True
         if not diagnostics:

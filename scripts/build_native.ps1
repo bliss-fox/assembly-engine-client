@@ -14,9 +14,12 @@ param(
     [switch]$BuildKernel,
     [switch]$BuildDesktop,
     [string]$VcpkgRoot = $env:VCPKG_ROOT,
+    [switch]$EnableOcct,
+    [switch]$EnableEigen,
     [switch]$EnableOndsel,
     [switch]$EnableCoal,
-    [switch]$EnableChrono
+    [switch]$EnableChrono,
+    [string]$StagePythonRuntime = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -41,8 +44,8 @@ if ($BuildKernel) {
         "-G", "Ninja",
         "-DCMAKE_BUILD_TYPE=Release",
         "-DPython_EXECUTABLE=$PyExe",
-        "-DASM_KERNEL_WITH_OCCT=ON",
-        "-DASM_KERNEL_WITH_EIGEN=ON",
+        "-DASM_KERNEL_WITH_OCCT=$(if ($EnableOcct -or $VcpkgRoot) {'ON'} else {'OFF'})",
+        "-DASM_KERNEL_WITH_EIGEN=$(if ($EnableEigen -or $VcpkgRoot) {'ON'} else {'OFF'})",
         "-DASM_KERNEL_WITH_ONDSEL=$(if ($EnableOndsel) {'ON'} else {'OFF'})",
         "-DASM_KERNEL_WITH_COAL=$(if ($EnableCoal) {'ON'} else {'OFF'})",
         "-DASM_KERNEL_WITH_CHRONO=$(if ($EnableChrono) {'ON'} else {'OFF'})"
@@ -63,6 +66,23 @@ if ($BuildKernel) {
 if ($BuildDesktop) {
     Write-Host "=== [2/2] Building Frontend & Tauri v2 Desktop Release ===" -ForegroundColor Cyan
     $DesktopDir = Join-Path $RepoRoot "apps\desktop"
+    $ResDir = Join-Path $DesktopDir "src-tauri\resources"
+    $EngineResDir = Join-Path $ResDir "engine"
+    if (Test-Path $EngineResDir) {
+        Remove-Item -Recurse -Force $EngineResDir
+    }
+    New-Item -ItemType Directory -Force -Path $EngineResDir | Out-Null
+    Copy-Item -Recurse -Force (Join-Path $RepoRoot "packages\engine\src\assembly_engine") $EngineResDir
+    Get-ChildItem -Path $EngineResDir -Directory -Recurse -Filter "__pycache__" -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
+    $PydFile = Get-ChildItem (Join-Path $RepoRoot "packages\engine\src") -Filter "asm_kernel*.pyd" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($PydFile) {
+        Copy-Item -Force $PydFile.FullName $EngineResDir
+    }
+    if ($StagePythonRuntime -and (Test-Path $StagePythonRuntime)) {
+        Write-Host "Staging embedded Python runtime from $StagePythonRuntime -> $ResDir\runtime\python" -ForegroundColor Cyan
+        New-Item -ItemType Directory -Force -Path (Join-Path $ResDir "runtime") | Out-Null
+        Copy-Item -Recurse -Force $StagePythonRuntime (Join-Path $ResDir "runtime\python")
+    }
     Push-Location $DesktopDir
     try {
         & npm run build

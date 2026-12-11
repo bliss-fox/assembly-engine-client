@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import secrets
 import subprocess
 import sys
 import threading
@@ -22,7 +23,7 @@ ROOT = Path(__file__).resolve().parent.parent
 DESKTOP_DIR = ROOT / "apps" / "desktop"
 
 
-def run_sidecar_supervisor(stop_event: threading.Event, port: int) -> None:
+def run_sidecar_supervisor(stop_event: threading.Event, port: int, auth_token: str) -> None:
     restarts = 0
     while not stop_event.is_set():
         cmd = [
@@ -37,8 +38,11 @@ def run_sidecar_supervisor(stop_event: threading.Event, port: int) -> None:
             str(ROOT / ".cache" / "stm_checkpoint.json"),
             "--demo-dir",
             str(ROOT / ".cache" / "demo_steps"),
+            "--allow-debug-crash",
         ]
-        proc = subprocess.Popen(cmd, cwd=str(ROOT))
+        env = dict(os.environ)
+        env["ASM_ENGINE_AUTH_TOKEN"] = auth_token
+        proc = subprocess.Popen(cmd, cwd=str(ROOT), env=env)
         while proc.poll() is None and not stop_event.is_set():
             time.sleep(0.15)
         if stop_event.is_set():
@@ -58,14 +62,19 @@ def run_sidecar_supervisor(stop_event: threading.Event, port: int) -> None:
 
 def main() -> int:
     port = int(os.environ.get("ASM_ENGINE_PORT", "18420"))
+    auth_token = os.environ.get("ASM_ENGINE_AUTH_TOKEN") or secrets.token_hex(24)
     stop_event = threading.Event()
-    sup_thread = threading.Thread(target=run_sidecar_supervisor, args=(stop_event, port), daemon=True)
+    sup_thread = threading.Thread(
+        target=run_sidecar_supervisor, args=(stop_event, port, auth_token), daemon=True
+    )
     sup_thread.start()
 
     time.sleep(0.8)
     npm_exe = "npm.cmd" if os.name == "nt" else "npm"
+    vite_env = dict(os.environ)
+    vite_env["VITE_ASM_ENGINE_TOKEN"] = auth_token
     print(f"[dev] Launching frontend workbench at http://127.0.0.1:1420 (kernel RPC: http://127.0.0.1:{port})", flush=True)
-    vite = subprocess.Popen([npm_exe, "run", "dev"], cwd=str(DESKTOP_DIR))
+    vite = subprocess.Popen([npm_exe, "run", "dev"], cwd=str(DESKTOP_DIR), env=vite_env)
     try:
         return vite.wait()
     except KeyboardInterrupt:

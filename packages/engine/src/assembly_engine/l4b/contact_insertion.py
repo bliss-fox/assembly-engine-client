@@ -16,13 +16,28 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+import threading
 import time
 from typing import Any
 
 import numpy as np
 import warp as wp
 
-wp.init()
+from .roi_sdf import LocalPortRoiSdf
+
+_WARP_INIT_LOCK = threading.Lock()
+_WARP_INITIALIZED = False
+
+
+def _ensure_warp_init() -> None:
+    """Lazily initialize NVIDIA Warp only when L4-B compute is actually requested."""
+    global _WARP_INITIALIZED
+    if _WARP_INITIALIZED:
+        return
+    with _WARP_INIT_LOCK:
+        if not _WARP_INITIALIZED:
+            wp.init()
+            _WARP_INITIALIZED = True
 
 # Outcome integer codes emitted by GPU Warp kernel
 OUTCOME_INSERTED_SMOOTH = 0
@@ -97,6 +112,74 @@ def _bore_sdf_and_grad(
     return wp.vec4(nx_b, ny_b, nz_b, d_bore)
 
 
+@wp.func
+def _trilinear_sample_3d(
+    grid: wp.array3d(dtype=float),
+    fx: float,
+    fy: float,
+    fz: float,
+    nx: int,
+    ny: int,
+    nz: int,
+) -> float:
+    x0 = wp.clamp(int(wp.floor(fx)), 0, nx - 2)
+    y0 = wp.clamp(int(wp.floor(fy)), 0, ny - 2)
+    z0 = wp.clamp(int(wp.floor(fz)), 0, nz - 2)
+    tx = wp.clamp(fx - float(x0), 0.0, 1.0)
+    ty = wp.clamp(fy - float(y0), 0.0, 1.0)
+    tz = wp.clamp(fz - float(z0), 0.0, 1.0)
+
+    c000 = grid[x0, y0, z0]
+    c100 = grid[x0 + 1, y0, z0]
+    c010 = grid[x0, y0 + 1, z0]
+    c110 = grid[x0 + 1, y0 + 1, z0]
+    c001 = grid[x0, y0, z0 + 1]
+    c101 = grid[x0 + 1, y0, z0 + 1]
+    c011 = grid[x0, y0 + 1, z0 + 1]
+    c111 = grid[x0 + 1, y0 + 1, z0 + 1]
+
+    c00 = c000 * (1.0 - tx) + c100 * tx
+    c10 = c010 * (1.0 - tx) + c110 * tx
+    c01 = c001 * (1.0 - tx) + c101 * tx
+    c11 = c011 * (1.0 - tx) + c111 * tx
+
+    c0 = c00 * (1.0 - ty) + c10 * ty
+    c1 = c01 * (1.0 - ty) + c11 * ty
+    return c0 * (1.0 - tz) + c1 * tz
+
+
+@wp.func
+def _sample_roi_sdf_grid_and_grad(
+    px: float,
+    py: float,
+    pz: float,
+    grid: wp.array3d(dtype=float),
+    gmin_x: float,
+    gmin_y: float,
+    gmin_z: float,
+    step_x: float,
+    step_y: float,
+    step_z: float,
+    nx: int,
+    ny: int,
+    nz: int,
+) -> wp.vec4:
+    """Query local 3D ROI SDF volume with trilinear interpolation & central-difference normal."""
+    fx = (px - gmin_x) / wp.max(step_x, 1.0e-5)
+    fy = (py - gmin_y) / wp.max(step_y, 1.0e-5)
+    fz = (pz - gmin_z) / wp.max(step_z, 1.0e-5)
+    phi = _trilinear_sample_3d(grid, fx, fy, fz, nx, ny, nz)
+
+    eps = float(0.5)
+    gx = (_trilinear_sample_3d(grid, fx + eps, fy, fz, nx, ny, nz) - _trilinear_sample_3d(grid, fx - eps, fy, fz, nx, ny, nz)) / wp.max(2.0 * eps * step_x, 1.0e-5)
+    gy = (_trilinear_sample_3d(grid, fx, fy + eps, fz, nx, ny, nz) - _trilinear_sample_3d(grid, fx, fy - eps, fz, nx, ny, nz)) / wp.max(2.0 * eps * step_y, 1.0e-5)
+    gz = (_trilinear_sample_3d(grid, fx, fy, fz + eps, nx, ny, nz) - _trilinear_sample_3d(grid, fx, fy, fz - eps, nx, ny, nz)) / wp.max(2.0 * eps * step_z, 1.0e-5)
+    gn = wp.sqrt(gx * gx + gy * gy + gz * gz)
+    if gn > 1.0e-6:
+        return wp.vec4(gx / gn, gy / gn, gz / gn, phi)
+    return wp.vec4(0.0, 0.0, -1.0, phi)
+
+
 @wp.kernel
 def _peg_in_hole_insertion_kernel(
     hole_diam_arr: wp.array(dtype=float),
@@ -115,6 +198,15 @@ def _peg_in_hole_insertion_kernel(
     k_axial_n_mm: float,
     contact_modulus_n_mm2: float,
     force_limit_n: float,
+    rcc_height_mm: float,
+    use_roi_grid: int,
+    roi_grid: wp.array3d(dtype=float),
+    roi_gmin_x: float,
+    roi_gmin_y: float,
+    roi_gmin_z: float,
+    roi_step_x: float,
+    roi_step_y: float,
+    roi_step_z: float,
     n_steps: int,
     n_sub: int,
     n_rings: int,
@@ -194,7 +286,7 @@ def _peg_in_hole_insertion_kernel(
             vz = wp.max(z - z_prev, 0.02)
 
             for r_i in range(n_rings):
-                # Dense ring placement near leading nose & chamfer + upper shank for true 2-point wedging!
+                # Dense ring placement near leading nose & chamfer + smooth upper shank distribution
                 s_h = float(0.0)
                 if r_i == 0:
                     s_h = float(0.0)
@@ -202,14 +294,10 @@ def _peg_in_hole_insertion_kernel(
                     s_h = wp.max(0.25, c_peg * 0.6)
                 elif r_i == 2:
                     s_h = wp.max(0.8, c_peg + 0.2)
-                elif r_i == 3:
-                    s_h = float(3.0)
-                elif r_i == 4:
-                    s_h = float(7.5)
-                elif r_i == 5:
-                    s_h = float(13.0)
                 else:
-                    s_h = wp.min(peg_len, target_depth_mm)
+                    frac_r = float(r_i - 2) / float(wp.max(n_rings - 3, 1))
+                    s_start = wp.max(1.2, c_peg + 0.5)
+                    s_h = s_start + (wp.min(peg_len, target_depth_mm) - s_start) * frac_r
 
                 # Local peg radius tapers across nose guide chamfer
                 r_local = float(peg_r)
@@ -233,6 +321,39 @@ def _peg_in_hole_insertion_kernel(
                     sdf_n = _bore_sdf_and_grad(
                         px, py, pz, hole_r, c_hole, tan_a, cos_a, sin_a, hole_depth
                     )
+                    # When a local 3D Port ROI SDF volume is bound, check for any non-axisymmetric
+                    # solid obstruction in the voxel grid (conservative intersection min(phi_analytic, phi_grid))
+                    if use_roi_grid == 1:
+                        roi_nx = roi_grid.shape[0]
+                        roi_ny = roi_grid.shape[1]
+                        roi_nz = roi_grid.shape[2]
+                        if (
+                            px > roi_gmin_x + roi_step_x
+                            and py > roi_gmin_y + roi_step_y
+                            and pz > roi_gmin_z + roi_step_z
+                            and px < roi_gmin_x + float(roi_nx - 2) * roi_step_x
+                            and py < roi_gmin_y + float(roi_ny - 2) * roi_step_y
+                            and pz < roi_gmin_z + float(roi_nz - 2) * roi_step_z
+                        ):
+                            grid_n = _sample_roi_sdf_grid_and_grad(
+                                px,
+                                py,
+                                pz,
+                                roi_grid,
+                                roi_gmin_x,
+                                roi_gmin_y,
+                                roi_gmin_z,
+                                roi_step_x,
+                                roi_step_y,
+                                roi_step_z,
+                                roi_nx,
+                                roi_ny,
+                                roi_nz,
+                            )
+                            # Trigger grid wall only when deeper than 1.5*voxel beyond analytic surface
+                            # (preserves micron-scale H7/h6 bore clearance while catching macro ROI obstacles!)
+                            if grid_n[3] < sdf_n[3] - 1.5 * roi_step_x:
+                                sdf_n = grid_n
                     phi = sdf_n[3]
                     if phi < 0.0:
                         pen = -phi
@@ -264,10 +385,10 @@ def _peg_in_hole_insertion_kernel(
                         fc_y = fc_y + fy_tot
                         fc_z = fc_z + fz_tot
 
-                        # Moment arm from peg nose (x, y, z) -> contact point (px, py, pz)
-                        rx_m = px - x
-                        ry_m = py - y
-                        rz_m = pz - z
+                        # Moment arm from RCC compliance center (x - ty*h_rcc, y + tx*h_rcc, z - h_rcc) -> contact point
+                        rx_m = px - (x - ty * rcc_height_mm)
+                        ry_m = py - (y + tx * rcc_height_mm)
+                        rz_m = pz - (z - rcc_height_mm)
                         mc_x = mc_x + (ry_m * fz_tot - rz_m * fy_tot)
                         mc_y = mc_y + (rz_m * fx_tot - rx_m * fz_tot)
 
@@ -290,11 +411,15 @@ def _peg_in_hole_insertion_kernel(
             eff_k_ax = k_axial_n_mm + patch_stiff * 8.0
             eff_k_rot = k_tilt_nmm_rad + patch_stiff * 400.0
 
-            x = x + wp.clamp(0.45 * tot_fx / eff_k_lat, -0.35, 0.35)
-            y = y + wp.clamp(0.45 * tot_fy / eff_k_lat, -0.35, 0.35)
+            dtx = wp.clamp(0.45 * tot_mx / eff_k_rot, -0.008, 0.008)
+            dty = wp.clamp(0.45 * tot_my / eff_k_rot, -0.008, 0.008)
+            # Couple rigid-body peg nose translation when rotating about an elevated RCC center (z_rcc = z - h_rcc):
+            # nose_offset_from_rcc = (0, 0, +h_rcc) => d_nose = dtheta x (0, 0, h_rcc) = (+dty * h_rcc, -dtx * h_rcc, 0)
+            x = x + wp.clamp(0.45 * tot_fx / eff_k_lat, -0.35, 0.35) + dty * rcc_height_mm
+            y = y + wp.clamp(0.45 * tot_fy / eff_k_lat, -0.35, 0.35) - dtx * rcc_height_mm
             z = z + wp.clamp(0.45 * tot_fz / eff_k_ax, -0.35, 0.35)
-            tx = tx + wp.clamp(0.45 * tot_mx / eff_k_rot, -0.008, 0.008)
-            ty = ty + wp.clamp(0.45 * tot_my / eff_k_rot, -0.008, 0.008)
+            tx = tx + dtx
+            ty = ty + dty
 
             fz_push = wp.max(0.0, k_axial_n_mm * (z_cmd - z))
 
@@ -380,6 +505,7 @@ class TightFitInsertionConfig:
     k_axial_n_mm: float = 120.0  # Axial pusher stiffness
     contact_modulus_n_mm2: float = 850.0  # Hydroelastic contact stiffness modulus
     force_limit_n: float = 180.0
+    rcc_height_mm: float = 0.0  # Remote Center of Compliance distance above peg tip (0 = tip-projected RCC)
     n_steps: int = 160
     prefer_gpu: bool = True
 
@@ -404,6 +530,7 @@ class TightFitInsertionConfig:
             k_axial_n_mm=max(5.0, float(data.get("k_axial_n_mm", 120.0))),
             contact_modulus_n_mm2=max(50.0, float(data.get("contact_modulus_n_mm2", 850.0))),
             force_limit_n=max(10.0, float(data.get("force_limit_n", 180.0))),
+            rcc_height_mm=max(0.0, float(data.get("rcc_height_mm", 0.0))),
             n_steps=max(40, min(400, int(data.get("n_steps", 160)))),
             prefer_gpu=bool(data.get("prefer_gpu", True)),
         )
@@ -426,6 +553,7 @@ class TightFitInsertionConfig:
             "k_axial_n_mm": self.k_axial_n_mm,
             "contact_modulus_n_mm2": self.contact_modulus_n_mm2,
             "force_limit_n": self.force_limit_n,
+            "rcc_height_mm": self.rcc_height_mm,
             "n_steps": self.n_steps,
             "prefer_gpu": self.prefer_gpu,
         }
@@ -433,13 +561,18 @@ class TightFitInsertionConfig:
 
 def resolve_compute_device(prefer_gpu: bool = True) -> tuple[str, str]:
     """Select NVIDIA Warp GPU (`cuda:0`) when present, else automatic deterministic CPU fallback."""
+    _ensure_warp_init()
     if prefer_gpu and wp.is_cuda_available():
         dev = wp.get_device("cuda:0")
         return "cuda:0", f"warp_gpu ({dev.name})"
     return "cpu", "warp_cpu_hydroelastic (Drake-equiv fallback)"
 
 
-def run_tight_fit_insertion(config: TightFitInsertionConfig) -> dict[str, Any]:
+def run_tight_fit_insertion(
+    config: TightFitInsertionConfig,
+    *,
+    roi_sdf: LocalPortRoiSdf | None = None,
+) -> dict[str, Any]:
     """Run a single high-resolution tight-fit SDF contact insertion simulation with full F(z) trace."""
     t0 = time.perf_counter()
     device, backend_label = resolve_compute_device(config.prefer_gpu)
@@ -447,6 +580,17 @@ def run_tight_fit_insertion(config: TightFitInsertionConfig) -> dict[str, Any]:
 
     def _arr1(val: float) -> wp.array:
         return wp.array(np.array([val], dtype=np.float32), device=device)
+
+    if roi_sdf is not None:
+        use_roi_grid = 1
+        roi_grid_wp = wp.array(np.ascontiguousarray(roi_sdf.sdf_grid, dtype=np.float32), device=device)
+        gmin_x, gmin_y, gmin_z = (float(v) for v in roi_sdf.grid_min_mm)
+        step_x, step_y, step_z = (float(v) for v in roi_sdf.grid_step_mm)
+    else:
+        use_roi_grid = 0
+        roi_grid_wp = wp.zeros((2, 2, 2), dtype=float, device=device)
+        gmin_x = gmin_y = gmin_z = 0.0
+        step_x = step_y = step_z = 1.0
 
     out_status = wp.zeros(1, dtype=int, device=device)
     out_peak = wp.zeros(1, dtype=float, device=device)
@@ -480,6 +624,15 @@ def run_tight_fit_insertion(config: TightFitInsertionConfig) -> dict[str, Any]:
             float(config.k_axial_n_mm),
             float(config.contact_modulus_n_mm2),
             float(config.force_limit_n),
+            float(config.rcc_height_mm),
+            int(use_roi_grid),
+            roi_grid_wp,
+            float(gmin_x),
+            float(gmin_y),
+            float(gmin_z),
+            float(step_x),
+            float(step_y),
+            float(step_z),
             int(n_steps),
             12,
             7,
@@ -553,6 +706,7 @@ def run_tight_fit_insertion(config: TightFitInsertionConfig) -> dict[str, Any]:
         "backend": backend_label,
         "device": device,
         "executed_on": f"local_{device}",
+        "roi_sdf_grid_bound": roi_sdf is not None,
         "outcome": outcome,
         "passed": outcome == "inserted_smooth",
         "peak_insertion_force_n": round(peak_force, 3),
@@ -603,6 +757,7 @@ def run_monte_carlo_yield(
     out_lat = wp.zeros(n, dtype=float, device=device)
     out_jam = wp.zeros(n, dtype=float, device=device)
     dummy_trace = wp.zeros(1, dtype=float, device=device)
+    dummy_roi_grid = wp.zeros((2, 2, 2), dtype=float, device=device)
 
     wp.launch(
         _peg_in_hole_insertion_kernel,
@@ -624,6 +779,15 @@ def run_monte_carlo_yield(
             float(config.k_axial_n_mm),
             float(config.contact_modulus_n_mm2),
             float(config.force_limit_n),
+            float(config.rcc_height_mm),
+            0,
+            dummy_roi_grid,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            1.0,
+            1.0,
             int(min(config.n_steps, 120)),
             10,
             7,

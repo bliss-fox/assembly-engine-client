@@ -1,16 +1,19 @@
 """Local Sidecar Control RPC & Binary Stream Server (Python 3.12 + OCCT 7.9 + Windows SHM).
 
-Architecture:
+Architecture & Security Hardening:
 - Control Channel (HTTP/JSON RPC on 127.0.0.1:<port>/rpc): tiny action transaction commands.
-- Data Channel (Windows Shared Memory mmap): zero-copy `ASMK` binary mesh & ~5KB pose buffers
+- Data Channel (Windows Shared Memory mmap): Seqlock-framed `ASMK v1` binary mesh & ~5KB pose buffers
   read directly by Tauri v2 Rust native shell (`src-tauri/src/shm.rs`), PLUS raw binary HTTP
-  endpoints (`/stream/meshes`, `/stream/poses`) serving the exact same `ASMK` buffer for browser dev mode.
-- Crash Isolation: On restart, restores last committed STM checkpoint in <200ms automatically.
+  endpoints (`/stream/meshes`, `/stream/poses`) serving the exact same `ASMK` buffer for dev mode.
+- CSRF / Origin Defense: strict Origin allowlist (no wildcard `*`), optional per-session
+  `X-Asmk-Token` constant-time authentication, bounded request body size, export extension & root
+  validation, and opt-in `--allow-debug-crash` guard on `simulate_crash`.
 """
 
 from __future__ import annotations
 
 import argparse
+import hmac
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -25,6 +28,49 @@ from ..domain.math3d import Transform3D
 from ..domain.modifiers import StockBridgeOp
 from ..l0.workspace import AssemblyWorkspace
 
+DEFAULT_ALLOWED_ORIGINS: frozenset[str] = frozenset(
+    {
+        "http://127.0.0.1:1420",
+        "http://localhost:1420",
+        "http://tauri.localhost",
+        "https://tauri.localhost",
+        "tauri://localhost",
+    }
+)
+MAX_RPC_BODY_BYTES = 4 * 1024 * 1024  # 4 MB hard ceiling
+
+
+def _validate_export_path(
+    raw_path: str | Path,
+    allowed_suffixes: tuple[str, ...],
+    allowed_root: Path | None = None,
+) -> Path:
+    resolved = Path(raw_path).resolve()
+    if resolved.suffix.lower() not in allowed_suffixes:
+        raise ValueError(
+            f"Export path {resolved.name!r} must end with one of {allowed_suffixes}"
+        )
+    if allowed_root is not None:
+        root_resolved = allowed_root.resolve()
+        if not resolved.is_relative_to(root_resolved):
+            raise ValueError(
+                f"Export path {resolved} escapes allowed export directory {root_resolved}"
+            )
+    return resolved
+
+
+def _validate_export_dir(raw_dir: str | Path | None, allowed_root: Path | None) -> Path | None:
+    if raw_dir is None:
+        return None
+    resolved = Path(raw_dir).resolve()
+    if allowed_root is not None:
+        root_resolved = allowed_root.resolve()
+        if not resolved.is_relative_to(root_resolved):
+            raise ValueError(
+                f"Export directory {resolved} escapes allowed export root {root_resolved}"
+            )
+    return resolved
+
 
 class EngineRPCDispatcher:
     """Thread-safe RPC command dispatcher wrapping AssemblyWorkspace."""
@@ -34,12 +80,24 @@ class EngineRPCDispatcher:
         workspace: AssemblyWorkspace,
         *,
         demo_export_dir: Path | None = None,
+        allow_debug_crash: bool = False,
+        allowed_export_root: Path | None = None,
     ) -> None:
         self.workspace = workspace
         self.demo_export_dir = demo_export_dir
+        self.allow_debug_crash = allow_debug_crash
+        self.allowed_export_root = allowed_export_root
         self._lock = threading.RLock()
         self.started_at = time.time()
         self.pid = os.getpid()
+
+    def get_mesh_bundle_bytes(self) -> bytes:
+        with self._lock:
+            return self.workspace.get_mesh_bundle_bytes()
+
+    def get_pose_stream_bytes(self) -> bytes:
+        with self._lock:
+            return self.workspace.get_pose_stream_bytes()
 
     def dispatch(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         p = params or {}
@@ -51,16 +109,28 @@ class EngineRPCDispatcher:
                     "pid": self.pid,
                     "uptime_s": round(time.time() - self.started_at, 2),
                     "backend": ws.kernel.backend_name,
+                    "native_capabilities": ws.kernel.native_capabilities(),
+                    "debug_crash_enabled": self.allow_debug_crash,
                     "revision": ws.document.revision,
                     "shm": ws.shm.metadata(),
                 }
             if method == "get_state":
                 return ws.get_state_snapshot()
             if method == "load_demo":
-                export_dir = p.get("export_dir") or self.demo_export_dir
+                raw_dir = p.get("export_dir")
+                export_dir = (
+                    _validate_export_dir(raw_dir, self.allowed_export_root)
+                    if raw_dir is not None
+                    else self.demo_export_dir
+                )
                 return ws.load_demo_assembly(export_dir=export_dir)
             if method == "load_m2_gantry_demo":
-                export_dir = p.get("export_dir") or self.demo_export_dir
+                raw_dir = p.get("export_dir")
+                export_dir = (
+                    _validate_export_dir(raw_dir, self.allowed_export_root)
+                    if raw_dir is not None
+                    else self.demo_export_dir
+                )
                 return ws.load_m2_gantry_demo(
                     include_obstacle=bool(p.get("include_obstacle", False)),
                     export_dir=export_dir,
@@ -128,6 +198,7 @@ class EngineRPCDispatcher:
                 return ws.configure_remote_offload(
                     remote_url=p.get("remote_url"),
                     enabled=bool(p.get("enabled", False)),
+                    auth_token=p.get("auth_token"),
                 )
             if method == "run_l4b_insertion":
                 return ws.run_l4b_insertion(
@@ -152,18 +223,25 @@ class EngineRPCDispatcher:
                 out_path = p.get("output_path")
                 if not out_path:
                     base_dir = self.demo_export_dir or Path.cwd() / ".cache" / "exports"
-                    out_path = str(Path(base_dir) / f"assembly_rev{ws.document.revision}.usda")
-                return ws.export_openusd(out_path)
+                    out_path = Path(base_dir) / f"assembly_rev{ws.document.revision}.usda"
+                validated = _validate_export_path(
+                    out_path, (".usda", ".usdc", ".usd"), self.allowed_export_root
+                )
+                return ws.export_openusd(validated)
             if method == "export_verification_report":
                 out_path = p.get("output_path")
                 if not out_path:
                     base_dir = self.demo_export_dir or Path.cwd() / ".cache" / "exports"
-                    out_path = str(Path(base_dir) / f"verification_bill_rev{ws.document.revision}.json")
-                return ws.export_verification_report(out_path)
+                    out_path = Path(base_dir) / f"verification_bill_rev{ws.document.revision}.json"
+                validated = _validate_export_path(out_path, (".json",), self.allowed_export_root)
+                return ws.export_verification_report(validated)
             if method == "import_step":
+                step_path = Path(p["step_path"]).resolve()
+                if step_path.suffix.lower() not in (".step", ".stp"):
+                    raise ValueError(f"Only .step/.stp files may be imported, got {step_path.name!r}")
                 tf = Transform3D.from_dict(p.get("transform")) if p.get("transform") else None
                 return ws.import_step_part(
-                    p["step_path"],
+                    step_path,
                     name=p.get("name"),
                     transform=tf,
                     fixed=bool(p.get("fixed", False)),
@@ -265,10 +343,17 @@ class EngineRPCDispatcher:
                 out_path = p.get("output_path")
                 if not out_path:
                     base_dir = self.demo_export_dir or Path.cwd() / ".cache" / "exports"
-                    out_path = str(Path(base_dir) / f"assembly_rev{ws.document.revision}.step")
-                return ws.export_step_ap242(out_path, instance_id=p.get("instance_id"))
+                    out_path = Path(base_dir) / f"assembly_rev{ws.document.revision}.step"
+                validated = _validate_export_path(
+                    out_path, (".step", ".stp"), self.allowed_export_root
+                )
+                return ws.export_step_ap242(validated, instance_id=p.get("instance_id"))
             if method == "simulate_crash":
-                # Schedules immediate abnormal exit so Tauri watchdog can demonstrate <0.2s auto-recovery
+                if not self.allow_debug_crash:
+                    raise PermissionError(
+                        "simulate_crash is disabled unless server is started with --allow-debug-crash"
+                    )
+
                 def _die() -> None:
                     time.sleep(0.05)
                     os._exit(42)
@@ -282,30 +367,61 @@ def create_http_server(
     host: str,
     port: int,
     dispatcher: EngineRPCDispatcher,
+    *,
+    auth_token: str | None = None,
+    allowed_origins: frozenset[str] | set[str] | None = None,
 ) -> ThreadingHTTPServer:
+    origins = frozenset(allowed_origins) if allowed_origins is not None else DEFAULT_ALLOWED_ORIGINS
+
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
-        def _cors_headers(self) -> None:
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        def _check_host(self) -> bool:
+            """Defend against DNS rebinding even when auth_token is omitted in local dev scripts."""
+            host_hdr = (self.headers.get("Host") or "").strip().lower()
+            if not host_hdr:
+                return True
+            if host_hdr.startswith("[::1]"):
+                return True
+            hostname = host_hdr.split(":", 1)[0]
+            return hostname in ("127.0.0.1", "localhost")
 
-        def _send_json(self, code: int, payload: dict[str, Any]) -> None:
+        def _check_origin(self) -> tuple[bool, str | None]:
+            origin = self.headers.get("Origin")
+            if not origin:
+                return True, None
+            if origin in origins:
+                return True, origin
+            return False, None
+
+        def _check_auth(self) -> bool:
+            if not auth_token:
+                return True
+            supplied = self.headers.get("X-Asmk-Token") or ""
+            return hmac.compare_digest(supplied, auth_token)
+
+        def _cors_headers(self, matched_origin: str | None) -> None:
+            if matched_origin:
+                self.send_header("Access-Control-Allow-Origin", matched_origin)
+                self.send_header("Vary", "Origin")
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Asmk-Token")
+
+        def _send_json(self, code: int, payload: dict[str, Any], origin: str | None = None) -> None:
             raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             self.send_response(code)
-            self._cors_headers()
+            self._cors_headers(origin)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
 
-        def _send_binary(self, data: bytes) -> None:
+        def _send_binary(self, data: bytes, origin: str | None = None) -> None:
             self.send_response(HTTPStatus.OK)
-            self._cors_headers()
+            self._cors_headers(origin)
             self.send_header("Content-Type", "application/octet-stream")
             self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(data)))
@@ -313,46 +429,84 @@ def create_http_server(
             self.wfile.write(data)
 
         def do_OPTIONS(self) -> None:  # noqa: N802
+            if not self._check_host():
+                self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Host not allowed"})
+                return
+            ok_origin, matched = self._check_origin()
+            if not ok_origin:
+                self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Origin not allowed"})
+                return
             self.send_response(HTTPStatus.NO_CONTENT)
-            self._cors_headers()
+            self._cors_headers(matched)
             self.send_header("Content-Length", "0")
             self.end_headers()
 
         def do_GET(self) -> None:  # noqa: N802
+            if not self._check_host():
+                self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Host not allowed"})
+                return
+            ok_origin, matched = self._check_origin()
+            if not ok_origin:
+                self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Origin not allowed"})
+                return
+            if not self._check_auth():
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "Invalid X-Asmk-Token"}, matched)
+                return
+
             path = self.path.split("?", 1)[0]
             if path == "/health":
-                self._send_json(HTTPStatus.OK, dispatcher.dispatch("health"))
+                self._send_json(HTTPStatus.OK, dispatcher.dispatch("health"), matched)
                 return
             if path == "/stream/meshes":
-                self._send_binary(dispatcher.workspace.get_mesh_bundle_bytes())
+                self._send_binary(dispatcher.get_mesh_bundle_bytes(), matched)
                 return
             if path == "/stream/poses":
-                self._send_binary(dispatcher.workspace.get_pose_stream_bytes())
+                self._send_binary(dispatcher.get_pose_stream_bytes(), matched)
                 return
-            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Unknown path {path}"})
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Unknown path {path}"}, matched)
 
         def do_POST(self) -> None:  # noqa: N802
+            if not self._check_host():
+                self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Host not allowed"})
+                return
+            ok_origin, matched = self._check_origin()
+            if not ok_origin:
+                self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Origin not allowed"})
+                return
+            if not self._check_auth():
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "Invalid X-Asmk-Token"}, matched)
+                return
+
             path = self.path.split("?", 1)[0]
             if path != "/rpc":
-                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Unknown path {path}"})
+                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Unknown path {path}"}, matched)
                 return
-            length = int(self.headers.get("Content-Length") or "0")
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid Content-Length"}, matched)
+                return
+            if length < 0 or length > MAX_RPC_BODY_BYTES:
+                self._send_json(
+                    HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                    {"ok": False, "error": f"Request body exceeds limit ({MAX_RPC_BODY_BYTES} bytes)"},
+                    matched,
+                )
+                return
             body = self.rfile.read(length) if length > 0 else b"{}"
             try:
                 req = json.loads(body.decode("utf-8"))
                 method = str(req.get("method") or "")
                 params = req.get("params") or {}
                 result = dispatcher.dispatch(method, params)
-                self._send_json(HTTPStatus.OK, {"ok": True, "result": result})
+                self._send_json(HTTPStatus.OK, {"ok": True, "result": result}, matched)
+            except PermissionError as exc:
+                self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": str(exc)}, matched)
             except Exception as exc:
-                self._send_json(
-                    HTTPStatus.BAD_REQUEST,
-                    {
-                        "ok": False,
-                        "error": str(exc),
-                        "traceback": traceback.format_exc(limit=4),
-                    },
-                )
+                err_payload: dict[str, Any] = {"ok": False, "error": str(exc)}
+                if dispatcher.allow_debug_crash:
+                    err_payload["traceback"] = traceback.format_exc(limit=4)
+                self._send_json(HTTPStatus.BAD_REQUEST, err_payload, matched)
 
     return ThreadingHTTPServer((host, port), Handler)
 
@@ -365,11 +519,19 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--demo-dir", default=".cache/demo_steps")
     parser.add_argument("--mesh-tag", default="Local\\AsmEngineMeshSHM_v1")
     parser.add_argument("--pose-tag", default="Local\\AsmEnginePoseSHM_v1")
+    parser.add_argument("--auth-token", default=os.environ.get("ASM_ENGINE_AUTH_TOKEN"))
+    parser.add_argument(
+        "--allow-debug-crash",
+        action="store_true",
+        default=os.environ.get("ASM_ENGINE_ALLOW_DEBUG_CRASH", "").lower() in ("1", "true", "yes"),
+    )
+    parser.add_argument("--export-root", default=os.environ.get("ASM_ENGINE_EXPORT_ROOT"))
     parser.add_argument("--no-autoload-demo", action="store_true")
     args = parser.parse_args(argv)
 
     checkpoint = Path(args.checkpoint).resolve()
     demo_dir = Path(args.demo_dir).resolve()
+    export_root = Path(args.export_root).resolve() if args.export_root else None
     ws = AssemblyWorkspace(
         checkpoint_path=checkpoint,
         mesh_tag=args.mesh_tag,
@@ -380,8 +542,18 @@ def main(argv: list[str] | None = None) -> int:
     if not recovered and not args.no_autoload_demo:
         ws.load_demo_assembly(export_dir=demo_dir)
 
-    dispatcher = EngineRPCDispatcher(ws, demo_export_dir=demo_dir)
-    server = create_http_server(args.host, args.port, dispatcher)
+    dispatcher = EngineRPCDispatcher(
+        ws,
+        demo_export_dir=demo_dir,
+        allow_debug_crash=bool(args.allow_debug_crash),
+        allowed_export_root=export_root,
+    )
+    server = create_http_server(
+        args.host,
+        args.port,
+        dispatcher,
+        auth_token=args.auth_token or None,
+    )
     print(
         json.dumps(
             {
@@ -390,6 +562,7 @@ def main(argv: list[str] | None = None) -> int:
                 "port": args.port,
                 "pid": os.getpid(),
                 "backend": ws.kernel.backend_name,
+                "auth_enabled": bool(args.auth_token),
                 "recovered_checkpoint": recovered,
                 "shm": ws.shm.metadata(),
             }

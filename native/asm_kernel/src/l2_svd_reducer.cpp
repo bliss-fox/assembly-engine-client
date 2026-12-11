@@ -11,6 +11,14 @@
 
 namespace asm_kernel {
 
+bool has_eigen_support() noexcept {
+#ifdef ASM_KERNEL_HAS_EIGEN
+    return true;
+#else
+    return false;
+#endif
+}
+
 SvdReductionOutput reduce_jacobian_eigen(
     const std::vector<double>& jacobian_row_major,
     int32_t rows,

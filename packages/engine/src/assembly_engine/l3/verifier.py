@@ -138,10 +138,17 @@ class L3VerificationEngine:
     ) -> SweptVerificationReport:
         t0 = time.perf_counter()
         candidates = self.broadphase.check_swept_broadphase(
-            doc, visual_meshes, sweep.frames, clearance_eps_mm=clearance_eps_mm, substeps_per_segment=2
+            doc, visual_meshes, sweep.frames, clearance_eps_mm=clearance_eps_mm, substeps_per_segment=3
         )
         frame_by_idx = {f.step_index: f for f in sweep.frames}
-        results: list[NarrowphasePairResult] = []
+        severity_rank = {
+            "interference": 4,
+            "whitelisted_thread": 3,
+            "whitelisted_press_fit": 3,
+            "touching": 2,
+            "clear": 1,
+        }
+        worst_by_pair: dict[tuple[str, str], NarrowphasePairResult] = {}
 
         for cand in candidates:
             frame = frame_by_idx.get(cand.frame_index or 0, sweep.frames[0])
@@ -159,9 +166,20 @@ class L3VerificationEngine:
                 frame_index=cand.frame_index,
                 fraction=cand.fraction,
             )
-            results.append(res)
+            pair = (res.instance_a_id, res.instance_b_id)
+            prev = worst_by_pair.get(pair)
+            if prev is None:
+                worst_by_pair[pair] = res
+            else:
+                r_new = (severity_rank.get(res.status, 0), res.interference_volume_mm3, -res.min_distance_mm)
+                r_old = (severity_rank.get(prev.status, 0), prev.interference_volume_mm3, -prev.min_distance_mm)
+                if r_new > r_old:
+                    worst_by_pair[pair] = res
 
-        results.sort(key=lambda r: (0 if r.is_failure else 1, -r.interference_volume_mm3, r.min_distance_mm))
+        results = sorted(
+            worst_by_pair.values(),
+            key=lambda r: (0 if r.is_failure else 1, -r.interference_volume_mm3, r.min_distance_mm),
+        )
         int_cnt = sum(1 for r in results if r.status == "interference")
         wl_cnt = sum(1 for r in results if r.status in ("whitelisted_thread", "whitelisted_press_fit"))
         return SweptVerificationReport(
@@ -195,7 +213,8 @@ class L3VerificationEngine:
         ignore_ids = {
             iid
             for iid, other in doc.instances.items()
-            if other.owner_modifier_id in owned_mod_ids
+            if other.owner_instance_id == instance_id
+            or (other.owner_instance_id is None and other.owner_modifier_id in owned_mod_ids)
         }
         hits = self.broadphase.check_axial_corridor(
             doc,
@@ -207,11 +226,48 @@ class L3VerificationEngine:
             poses=poses,
             ignore_instance_ids=ignore_ids,
         )
+        # Stage 2 OCCT B-Rep confirmation on FCL corridor hits to eliminate tessellation false positives!
+        import numpy as np
+        from ..domain.math3d import unit_vec3
+
+        pose_map = dict(poses or {iid: ins.transform for iid, ins in doc.instances.items()})
+        base_tf = pose_map[instance_id]
+        u_axis = unit_vec3(axis_world)
+        confirmed_by_blocker: dict[str, CorridorStepHit] = {}
+        for h in hits:
+            if h.blocking_instance_id in confirmed_by_blocker:
+                # Representative hits are sorted by ascending distance; earliest confirmed hit wins!
+                continue
+            shifted_p = np.asarray(base_tf.translation_mm, dtype=np.float64) + h.distance_along_axis_mm * u_axis
+            shifted_tf = Transform3D(
+                translation_mm=(float(shifted_p[0]), float(shifted_p[1]), float(shifted_p[2])),
+                quaternion_xyzw=base_tf.quaternion_xyzw,
+            )
+            step_poses = dict(pose_map)
+            step_poses[instance_id] = shifted_tf
+            narrow = evaluate_narrowphase_pair(
+                doc,
+                evaluated_shapes,
+                step_poses,
+                instance_id,
+                h.blocking_instance_id,
+            )
+            if narrow.status == "interference":
+                confirmed_by_blocker[h.blocking_instance_id] = CorridorStepHit(
+                    distance_along_axis_mm=h.distance_along_axis_mm,
+                    blocking_instance_id=h.blocking_instance_id,
+                    bvh_distance_mm=narrow.min_distance_mm,
+                    witness_point_mm=narrow.witness_point_a_mm or h.witness_point_mm,
+                )
+        confirmed_hits = sorted(
+            confirmed_by_blocker.values(),
+            key=lambda x: (x.distance_along_axis_mm, x.blocking_instance_id),
+        )
         return CorridorReport(
             instance_id=instance_id,
             axis_world=axis_world,
             retreat_distance_mm=retreat_distance_mm,
-            insertable=(len(hits) == 0),
+            insertable=(len(confirmed_hits) == 0),
             elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-            obstructions=hits,
+            obstructions=confirmed_hits,
         )

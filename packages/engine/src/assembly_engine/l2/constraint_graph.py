@@ -119,7 +119,8 @@ def compile_constraint_system(
 
     for iid, inst in all_instances.items():
         if inst.owner_modifier_id is not None:
-            host_id = mod_to_host.get(inst.owner_modifier_id)
+            # Prefer explicit owner_instance_id (handles multiple instances sharing the same PartDefinition!)
+            host_id = inst.owner_instance_id or mod_to_host.get(inst.owner_modifier_id)
             if host_id and host_id in all_instances:
                 rel = compose_transform(invert_transform(all_instances[host_id].transform), inst.transform)
                 rigid_followers[iid] = (host_id, rel)

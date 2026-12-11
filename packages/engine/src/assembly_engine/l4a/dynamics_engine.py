@@ -23,10 +23,19 @@ from typing import Any
 import numpy as np
 from OCP.TopoDS import TopoDS_Shape
 
-from ..domain.math3d import Transform3D, compose_transform, make_orthonormal_frame, transform_point
+from ..domain.math3d import (
+    Transform3D,
+    compose_transform,
+    invert_transform,
+    make_orthonormal_frame,
+    mat3_to_quat_xyzw,
+    transform_point,
+    unit_vec3,
+)
 from ..domain.ports import default_stiffness_for_interface
 from ..domain.scene_graph import AssemblyDocument
 from ..kernel.occt_backend import BRepKernel
+from ..l2.jacobian_reducer import so3_exp
 from ..l2.kinematics_solver import solve_mechanism
 from .bushing_solver import BushingFrameResult, BushingSupportInput, solve_bushing_equilibrium
 from .motor_envelope import (
@@ -220,6 +229,17 @@ def _sample_cycle(
     return "return", cfg.stroke_end_mm - dist * s, -(dist / tm) * ds, -(dist / (tm**2)) * d2s
 
 
+def _rotational_inertia_about_axis(
+    inertia_tensor_3x3: list[list[float]],
+    local_axis: tuple[float, float, float],
+) -> float:
+    """Compute scalar moment of inertia I_axis = u^T * I * u about an arbitrary unit rotation axis."""
+    u = unit_vec3(local_axis)
+    mat = np.asarray(inertia_tensor_3x3, dtype=np.float64)
+    val = float(u @ mat @ u)
+    return max(0.0, val)
+
+
 def run_l4a_dynamics(
     doc: AssemblyDocument,
     evaluated_shapes: dict[str, TopoDS_Shape],
@@ -288,6 +308,9 @@ def run_l4a_dynamics(
     belt_ratio = 1.0  # theta_screw / theta_motor
     screw_body_id: str | None = None
     motor_body_id: str | None = None
+    screw_local_axis: tuple[float, float, float] = (1.0, 0.0, 0.0)
+    motor_local_axis: tuple[float, float, float] = (1.0, 0.0, 0.0)
+    actuator_line_point_world: np.ndarray | None = None
 
     screw_cpl = next(
         (c for c in doc.couplings.values() if c.enabled and c.coupling_type == "screw" and c.joint_b_id == drive_joint.joint_id),
@@ -298,6 +321,18 @@ def run_l4a_dynamics(
         j_screw = doc.kinematic_joints.get(screw_cpl.joint_a_id)
         if j_screw:
             screw_body_id = j_screw.child_instance_id
+            s_inst = doc.instances.get(screw_body_id)
+            if s_inst:
+                s_port = doc.definitions[s_inst.definition_id].get_port(j_screw.child_port_uuid)
+                if s_port is not None:
+                    screw_local_axis = s_port.z_axis
+            p_s_inst = doc.instances.get(j_screw.parent_instance_id)
+            if p_s_inst:
+                p_s_port = doc.definitions[p_s_inst.definition_id].get_port(j_screw.parent_port_uuid)
+                if p_s_port is not None:
+                    actuator_line_point_world = np.asarray(
+                        transform_point(p_s_inst.transform, p_s_port.origin_mm), dtype=np.float64
+                    )
         belt_cpl = next(
             (
                 c
@@ -311,23 +346,32 @@ def run_l4a_dynamics(
             j_motor = doc.kinematic_joints.get(belt_cpl.joint_a_id)
             if j_motor:
                 motor_body_id = j_motor.child_instance_id
+                m_inst = doc.instances.get(motor_body_id)
+                if m_inst:
+                    m_port = doc.definitions[m_inst.definition_id].get_port(j_motor.child_port_uuid)
+                    if m_port is not None:
+                        motor_local_axis = m_port.z_axis
 
     # Effective linear advance per 1 revolution of the motor shaft: L_eff = lead * (theta_screw / theta_motor)
     effective_lead_mm = screw_lead_mm * belt_ratio
     effective_lead_m = effective_lead_mm * 1e-3
 
-    # Exact rotating inertia reflected to motor shaft (kg*m^2) from OCCT 3x3 inertia tensors!
-    j_screw_xx = 0.0
+    # Exact rotating inertia reflected to motor shaft (kg*m^2) projected onto EACH shaft's true rotation axis!
+    j_screw_axis = 0.0
     if screw_body_id and screw_body_id in body_mass_props:
-        j_screw_xx = float(body_mass_props[screw_body_id]["inertia_tensor_kg_m2"][0][0])
-    j_motor_pulley_xx = 0.0
+        j_screw_axis = _rotational_inertia_about_axis(
+            body_mass_props[screw_body_id]["inertia_tensor_kg_m2"], screw_local_axis
+        )
+    j_motor_pulley_axis = 0.0
     if motor_body_id and motor_body_id in body_mass_props:
-        j_motor_pulley_xx = float(body_mass_props[motor_body_id]["inertia_tensor_kg_m2"][0][0])
+        j_motor_pulley_axis = _rotational_inertia_about_axis(
+            body_mass_props[motor_body_id]["inertia_tensor_kg_m2"], motor_local_axis
+        )
     j_reflected_trans = total_mass_kg * (effective_lead_m / (2.0 * math.pi)) ** 2
     j_eq_motor = (
         motor.rotor_inertia_kg_m2
-        + j_motor_pulley_xx
-        + j_screw_xx * (belt_ratio**2)
+        + j_motor_pulley_axis
+        + j_screw_axis * (belt_ratio**2)
         + j_reflected_trans
     )
 
@@ -349,6 +393,8 @@ def run_l4a_dynamics(
     torques_nm: list[float] = []
 
     prev_poses: dict[str, Transform3D] | None = None
+    prev_u_vec: np.ndarray | None = None
+    dt_step_s = total_duration_s / max(n_steps - 1, 1)
     angle_refs_rad: dict[str, float] = {}
     gravity_vec = np.asarray(cfg.gravity_m_s2, dtype=np.float64)
 
@@ -422,8 +468,17 @@ def run_l4a_dynamics(
         f_grav_payload = cfg.payload_mass_kg * gravity_vec
         f_inert_struct = -struct_mass_kg * a_world_m_s2
         f_inert_payload = -cfg.payload_mass_kg * a_world_m_s2
-        # Process load opposes motion direction at the end-effector tip
-        motion_sign = 1.0 if v_mm_s > 1e-4 else (-1.0 if v_mm_s < -1e-4 else 0.0)
+        # Process load & static breakaway friction oppose motion direction (including t=0 step-accel start!)
+        if v_mm_s > 1e-4:
+            motion_sign = 1.0
+        elif v_mm_s < -1e-4:
+            motion_sign = -1.0
+        elif a_mm_s2 > 1e-3:
+            motion_sign = 1.0
+        elif a_mm_s2 < -1e-3:
+            motion_sign = -1.0
+        else:
+            motion_sign = 0.0
         f_process = -motion_sign * cfg.process_opposing_force_n * drive_axis_world
 
         net_force_n = f_grav_struct + f_grav_payload + f_inert_struct + f_inert_payload + f_process
@@ -432,14 +487,32 @@ def run_l4a_dynamics(
             + np.cross(payload_pt_w - com_combined_w, f_grav_payload + f_inert_payload + f_process)
         )
 
+        # Compute true actuator force application point on the moving body along the ballscrew axis!
+        actuator_pt_w: np.ndarray | None = None
+        if actuator_line_point_world is not None:
+            # Project combined COM onto the ballscrew axis line to get the instantaneous nut center
+            proj_s = float(np.dot(com_combined_w - actuator_line_point_world, drive_axis_world))
+            actuator_pt_w = actuator_line_point_world + proj_s * drive_axis_world
+        else:
+            nut_port = next(
+                (p for p in moving_def.ports if p.interface_type == "ballscrew-nut"),
+                None,
+            )
+            if nut_port is not None:
+                actuator_pt_w = np.asarray(transform_point(body_tf, nut_port.origin_mm), dtype=np.float64)
+
         bushing_res = solve_bushing_equilibrium(
             supports=supports,
             com_world_mm=com_combined_w,
             net_force_world_n=net_force_n,
             net_moment_about_com_nmm=net_moment_nmm,
             free_drive_axis_world=drive_axis_world,
+            actuator_application_world_mm=actuator_pt_w,
             tip_world_mm=payload_pt_w,
+            prev_u_vec=prev_u_vec,
+            dt_s=dt_step_s if idx > 0 else None,
         )
+        prev_u_vec = np.asarray(bushing_res.u_vec_state, dtype=np.float64)
 
         # Track worst elastic sag & support load (and capture L4-B handoff boundary condition!)
         tip_mag_um = float(np.linalg.norm(bushing_res.tip_deflection_mm)) * 1000.0
@@ -468,26 +541,41 @@ def run_l4a_dynamics(
 
         # Forward vs backdrive efficiency on lead screw + rotating inertia + preload drag
         screw_torque_load = axial_thrust_n * (effective_lead_m / (2.0 * math.pi))
-        if screw_torque_load * omega_motor_rad_s >= 0.0:
+        drive_power_sign = (
+            screw_torque_load * omega_motor_rad_s
+            if abs(omega_motor_rad_s) > 1e-6
+            else screw_torque_load * motion_sign
+        )
+        if drive_power_sign >= 0.0:
             tau_linear = screw_torque_load / cfg.screw_efficiency
         else:
             # Backdriving / regenerative braking uses inverse efficiency (<= 1.0)
             tau_linear = screw_torque_load * cfg.screw_efficiency
 
         tau_rot_inertia = (
-            motor.rotor_inertia_kg_m2 + j_motor_pulley_xx + j_screw_xx * (belt_ratio**2)
+            motor.rotor_inertia_kg_m2 + j_motor_pulley_axis + j_screw_axis * (belt_ratio**2)
         ) * alpha_motor_rad_s2
         tau_preload = motion_sign * cfg.preload_torque_nm
         motor_torque_nm = tau_linear + tau_rot_inertia + tau_preload
 
-        # Superimpose tiny elastic deflection on moving body pose (preserving exact physics truth)
+        # Superimpose full 6-DOF elastic deflection (translation + tilt about combined COM) onto moving body
+        # AND propagate rigidly to attached fasteners so bolts stay locked to the deflected bridge!
         defl_poses = dict(l2_res.poses)
-        bx, by, bz = body_tf.translation_mm
         dx, dy, dz = bushing_res.com_deflection_mm
-        defl_poses[moving_body_id] = Transform3D(
-            translation_mm=(bx + dx, by + dy, bz + dz),
-            quaternion_xyzw=body_tf.quaternion_xyzw,
+        dtheta_rad = np.asarray(bushing_res.com_rotation_mrad, dtype=np.float64) * 1e-3
+        r_defl = so3_exp(dtheta_rad)
+        orig_p = np.asarray(body_tf.translation_mm, dtype=np.float64)
+        new_p = com_combined_w + np.array([dx, dy, dz], dtype=np.float64) + r_defl @ (orig_p - com_combined_w)
+        new_rot = r_defl @ body_rot
+        deflected_body_tf = Transform3D(
+            translation_mm=(float(new_p[0]), float(new_p[1]), float(new_p[2])),
+            quaternion_xyzw=mat3_to_quat_xyzw(new_rot),
         )
+        defl_poses[moving_body_id] = deflected_body_tf
+        delta_tf = compose_transform(deflected_body_tf, invert_transform(body_tf))
+        for att_id in attached_ids:
+            if att_id != moving_body_id and att_id in defl_poses:
+                defl_poses[att_id] = compose_transform(delta_tf, defl_poses[att_id])
 
         times_s.append(t)
         speeds_rpm.append(motor_rpm)

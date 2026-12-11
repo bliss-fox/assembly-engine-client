@@ -1,6 +1,7 @@
 #include "asm_kernel/shm_writer.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <stdexcept>
@@ -43,51 +44,60 @@ void append_zeros(std::vector<uint8_t>& out, size_t count) {
 } // namespace
 
 ShmWriter::ShmWriter(std::string tag_name, size_t capacity_bytes)
-    : tag_name_(std::move(tag_name)) {
-    open_mapping(capacity_bytes);
+    : base_tag_name_(tag_name), tag_name_(std::move(tag_name)) {
+    open_mapping_atomic(tag_name_, capacity_bytes);
 }
 
 ShmWriter::~ShmWriter() {
     close_mapping();
 }
 
-void ShmWriter::open_mapping(size_t capacity_bytes) {
-    close_mapping();
-    capacity_bytes_ = std::max<size_t>(capacity_bytes, 4096);
+void ShmWriter::open_mapping_atomic(const std::string& new_tag, size_t new_capacity_bytes) {
+    // Open the replacement mapping BEFORE closing the previous mapping so a failed allocation
+    // leaves the existing channel completely intact!
+    const size_t cap = std::max<size_t>(new_capacity_bytes, 4096);
+    void* new_handle = nullptr;
+    void* new_ptr = nullptr;
 #ifdef _WIN32
-    const DWORD hi = static_cast<DWORD>((capacity_bytes_ >> 32) & 0xFFFFFFFFULL);
-    const DWORD lo = static_cast<DWORD>(capacity_bytes_ & 0xFFFFFFFFULL);
+    const uint64_t cap64 = static_cast<uint64_t>(cap);
+    const DWORD hi = static_cast<DWORD>((cap64 >> 32) & 0xFFFFFFFFULL);
+    const DWORD lo = static_cast<DWORD>(cap64 & 0xFFFFFFFFULL);
     HANDLE h = CreateFileMappingA(
         INVALID_HANDLE_VALUE,
         nullptr,
         PAGE_READWRITE,
         hi,
         lo,
-        tag_name_.c_str()
+        new_tag.c_str()
     );
     if (!h) {
-        throw std::runtime_error("CreateFileMappingA failed for SHM tag: " + tag_name_);
+        throw std::runtime_error("CreateFileMappingA failed for SHM tag: " + new_tag);
     }
-    void* ptr = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, capacity_bytes_);
+    void* ptr = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, cap);
     if (!ptr) {
         CloseHandle(h);
-        throw std::runtime_error("MapViewOfFile failed for SHM tag: " + tag_name_);
+        throw std::runtime_error("MapViewOfFile failed for SHM tag: " + new_tag);
     }
-    handle_ = static_cast<void*>(h);
-    mapped_ptr_ = ptr;
+    new_handle = static_cast<void*>(h);
+    new_ptr = ptr;
 #else
-    int fd = shm_open(tag_name_.c_str(), O_CREAT | O_RDWR, 0666);
-    if (fd < 0 || ftruncate(fd, static_cast<off_t>(capacity_bytes_)) != 0) {
+    int fd = shm_open(new_tag.c_str(), O_CREAT | O_RDWR, 0666);
+    if (fd < 0 || ftruncate(fd, static_cast<off_t>(cap)) != 0) {
         if (fd >= 0) close(fd);
-        throw std::runtime_error("shm_open failed for SHM tag: " + tag_name_);
+        throw std::runtime_error("shm_open failed for SHM tag: " + new_tag);
     }
-    void* ptr = mmap(nullptr, capacity_bytes_, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    void* ptr = mmap(nullptr, cap, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     close(fd);
     if (ptr == MAP_FAILED) {
-        throw std::runtime_error("mmap failed for SHM tag: " + tag_name_);
+        throw std::runtime_error("mmap failed for SHM tag: " + new_tag);
     }
-    mapped_ptr_ = ptr;
+    new_ptr = ptr;
 #endif
+    close_mapping();
+    tag_name_ = new_tag;
+    capacity_bytes_ = cap;
+    handle_ = new_handle;
+    mapped_ptr_ = new_ptr;
 }
 
 void ShmWriter::close_mapping() {
@@ -108,13 +118,34 @@ void ShmWriter::close_mapping() {
 #endif
 }
 
-void ShmWriter::write_bytes(const std::vector<uint8_t>& payload) {
+void ShmWriter::write_bytes_seqlock(const std::vector<uint8_t>& payload, uint32_t commit_seq_even) {
     if (payload.size() > capacity_bytes_) {
-        open_mapping(std::max(capacity_bytes_ * 2, payload.size() + 65536));
+        // Rotate to a new generation-suffixed tag atomically so Windows doesn't pin the old section size
+        const uint32_t next_gen = generation_ + 1u;
+        const std::string next_tag = base_tag_name_ + "_g" + std::to_string(next_gen);
+        open_mapping_atomic(next_tag, std::max(capacity_bytes_ * 2, payload.size() + 65536));
+        generation_ = next_gen;
     }
-    if (mapped_ptr_ && !payload.empty()) {
-        std::memcpy(mapped_ptr_, payload.data(), payload.size());
+    if (!mapped_ptr_ || payload.size() < sizeof(AsmkHeader)) {
+        return;
     }
+    auto* base = static_cast<uint8_t*>(mapped_ptr_);
+    constexpr size_t kSeqOffset = offsetof(AsmkHeader, commit_seq);
+    const uint32_t odd_seq = commit_seq_even - 1u;
+
+    // 1. Publish odd sequence number to signal active write
+    std::memcpy(base + kSeqOffset, &odd_seq, sizeof(uint32_t));
+    std::atomic_thread_fence(std::memory_order_release);
+
+    // 2. Write payload body and header prefix bytes [0..28)
+    if (payload.size() > sizeof(AsmkHeader)) {
+        std::memcpy(base + sizeof(AsmkHeader), payload.data() + sizeof(AsmkHeader), payload.size() - sizeof(AsmkHeader));
+    }
+    std::memcpy(base, payload.data(), kSeqOffset);
+    std::atomic_thread_fence(std::memory_order_release);
+
+    // 3. Publish even commit sequence last
+    std::memcpy(base + kSeqOffset, &commit_seq_even, sizeof(uint32_t));
 }
 
 std::vector<uint8_t> ShmWriter::publish_meshes(
@@ -133,11 +164,26 @@ std::vector<uint8_t> ShmWriter::publish_meshes(
 
     for (const auto& def_id : keys) {
         const auto& m = meshes.at(def_id);
+        if (m.positions.size() % 3 != 0 || m.normals.size() != m.positions.size()) {
+            throw std::invalid_argument("Mesh positions/normals buffer size mismatch for " + def_id);
+        }
+        const size_t v_cnt = m.positions.size() / 3;
+        if (m.face_ids.size() != v_cnt) {
+            throw std::invalid_argument("Mesh face_ids length must match vertex_count for " + def_id);
+        }
+        if (m.edge_positions.size() % 3 != 0) {
+            throw std::invalid_argument("Mesh edge_positions must be a multiple of 3 for " + def_id);
+        }
+        const size_t e_cnt = m.edge_positions.size() / 3;
+        if (m.edge_ids.size() != e_cnt) {
+            throw std::invalid_argument("Mesh edge_ids length must match edge_vertex_count for " + def_id);
+        }
+
         AsmkMeshEntryHeader entry{};
         entry.def_id_len = static_cast<uint32_t>(def_id.size());
-        entry.vertex_count = static_cast<uint32_t>(m.positions.size() / 3);
+        entry.vertex_count = static_cast<uint32_t>(v_cnt);
         entry.index_count = static_cast<uint32_t>(m.indices.size());
-        entry.edge_vertex_count = static_cast<uint32_t>(m.edge_positions.size() / 3);
+        entry.edge_vertex_count = static_cast<uint32_t>(e_cnt);
 
         append_raw(out, &entry, 1);
         append_raw(out, def_id.data(), def_id.size());
@@ -150,6 +196,7 @@ std::vector<uint8_t> ShmWriter::publish_meshes(
         append_raw(out, m.edge_ids.data(), m.edge_ids.size());
     }
 
+    commit_seq_ += 2u;
     AsmkHeader hdr{};
     std::memcpy(hdr.magic, kAsmkMagic, 4);
     hdr.version = kAsmkVersion;
@@ -158,10 +205,10 @@ std::vector<uint8_t> ShmWriter::publish_meshes(
     hdr.count = static_cast<uint32_t>(keys.size());
     hdr.total_bytes = static_cast<uint32_t>(out.size());
     hdr.timestamp_ms = 0;
-    hdr.reserved = 0;
+    hdr.commit_seq = commit_seq_;
     std::memcpy(out.data(), &hdr, sizeof(AsmkHeader));
 
-    write_bytes(out);
+    write_bytes_seqlock(out, commit_seq_);
     return out;
 }
 
@@ -196,6 +243,7 @@ std::vector<uint8_t> ShmWriter::publish_poses(
         std::chrono::steady_clock::now().time_since_epoch()
     ).count();
 
+    commit_seq_ += 2u;
     AsmkHeader hdr{};
     std::memcpy(hdr.magic, kAsmkMagic, 4);
     hdr.version = kAsmkVersion;
@@ -204,10 +252,10 @@ std::vector<uint8_t> ShmWriter::publish_poses(
     hdr.count = static_cast<uint32_t>(ordered.size());
     hdr.total_bytes = static_cast<uint32_t>(out.size());
     hdr.timestamp_ms = static_cast<uint32_t>(now_ms & 0xFFFFFFFFULL);
-    hdr.reserved = 0;
+    hdr.commit_seq = commit_seq_;
     std::memcpy(out.data(), &hdr, sizeof(AsmkHeader));
 
-    write_bytes(out);
+    write_bytes_seqlock(out, commit_seq_);
     return out;
 }
 

@@ -50,22 +50,23 @@ NB_MODULE(asm_kernel, m) {
 
     nb::class_<ShmWriter>(m, "ShmWriter")
         .def(nb::init<std::string, size_t>(), nb::arg("tag_name"), nb::arg("capacity_bytes"))
-        .def("publish_meshes", &ShmWriter::publish_meshes, nb::arg("meshes"), nb::arg("revision"))
-        .def("publish_poses", &ShmWriter::publish_poses, nb::arg("poses"), nb::arg("revision"))
+        .def("publish_meshes", &ShmWriter::publish_meshes, nb::arg("meshes"), nb::arg("revision"), nb::call_guard<nb::gil_scoped_release>())
+        .def("publish_poses", &ShmWriter::publish_poses, nb::arg("poses"), nb::arg("revision"), nb::call_guard<nb::gil_scoped_release>())
         .def_prop_ro("tag_name", &ShmWriter::tag_name)
         .def_prop_ro("capacity_bytes", &ShmWriter::capacity_bytes);
 
     nb::class_<BRepKernelNative>(m, "BRepKernelNative")
         .def(nb::init<>())
-        .def("import_step", &BRepKernelNative::import_step, nb::arg("step_path"))
-        .def("export_step_ap242", &BRepKernelNative::export_step_ap242, nb::arg("shape_handle"), nb::arg("output_path"))
-        .def("compute_mass_properties", &BRepKernelNative::compute_mass_properties, nb::arg("shape_handle"))
+        .def("import_step", &BRepKernelNative::import_step, nb::arg("step_path"), nb::call_guard<nb::gil_scoped_release>())
+        .def("export_step_ap242", &BRepKernelNative::export_step_ap242, nb::arg("shape_handle"), nb::arg("output_path"), nb::call_guard<nb::gil_scoped_release>())
+        .def("compute_mass_properties", &BRepKernelNative::compute_mass_properties, nb::arg("shape_handle"), nb::call_guard<nb::gil_scoped_release>())
         .def(
             "tessellate_with_topology_ids",
             &BRepKernelNative::tessellate_with_topology_ids,
             nb::arg("shape_handle"),
             nb::arg("linear_deflection") = 0.18,
-            nb::arg("angular_deflection") = 0.35
+            nb::arg("angular_deflection") = 0.35,
+            nb::call_guard<nb::gil_scoped_release>()
         )
         .def(
             "cut_cylindrical_holes",
@@ -74,7 +75,8 @@ NB_MODULE(asm_kernel, m) {
             nb::arg("origins_mm"),
             nb::arg("drill_dir"),
             nb::arg("diameter_mm"),
-            nb::arg("depth_mm")
+            nb::arg("depth_mm"),
+            nb::call_guard<nb::gil_scoped_release>()
         )
         .def("release_shape", &BRepKernelNative::release_shape, nb::arg("shape_handle"))
         .def_static("has_occt_support", &BRepKernelNative::has_occt_support);
@@ -94,6 +96,7 @@ NB_MODULE(asm_kernel, m) {
         .def_ro("overconstraint_conflicts", &SvdReductionOutput::overconstraint_conflicts)
         .def_ro("singular_values", &SvdReductionOutput::singular_values);
 
+    m.def("has_eigen_support", &has_eigen_support);
     m.def(
         "reduce_jacobian_eigen",
         &reduce_jacobian_eigen,
@@ -102,7 +105,8 @@ NB_MODULE(asm_kernel, m) {
         nb::arg("cols"),
         nb::arg("residuals"),
         nb::arg("rank_rtol") = 1e-6,
-        nb::arg("consistency_tol_mm") = 0.05
+        nb::arg("consistency_tol_mm") = 0.05,
+        nb::call_guard<nb::gil_scoped_release>()
     );
 
     nb::class_<BroadphaseHit>(m, "BroadphaseHit")
@@ -113,8 +117,8 @@ NB_MODULE(asm_kernel, m) {
 
     nb::class_<CoalCheckerNative>(m, "CoalCheckerNative")
         .def(nb::init<>())
-        .def("register_mesh", &CoalCheckerNative::register_mesh)
-        .def("check_pair_distances", &CoalCheckerNative::check_pair_distances)
+        .def("register_mesh", &CoalCheckerNative::register_mesh, nb::call_guard<nb::gil_scoped_release>())
+        .def("check_pair_distances", &CoalCheckerNative::check_pair_distances, nb::call_guard<nb::gil_scoped_release>())
         .def_static("has_coal_support", &CoalCheckerNative::has_coal_support);
 
     nb::class_<ChronoBushingPortSpec>(m, "ChronoBushingPortSpec")
@@ -141,6 +145,6 @@ NB_MODULE(asm_kernel, m) {
 
     nb::class_<ChronoDynamicsNative>(m, "ChronoDynamicsNative")
         .def(nb::init<>())
-        .def("simulate_bushing_gantry", &ChronoDynamicsNative::simulate_bushing_gantry)
+        .def("simulate_bushing_gantry", &ChronoDynamicsNative::simulate_bushing_gantry, nb::call_guard<nb::gil_scoped_release>())
         .def_static("has_chrono_support", &ChronoDynamicsNative::has_chrono_support);
 }

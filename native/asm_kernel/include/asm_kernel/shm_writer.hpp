@@ -32,11 +32,14 @@ public:
     size_t capacity_bytes() const noexcept { return capacity_bytes_; }
 
 private:
-    void open_mapping(size_t capacity_bytes);
+    void open_mapping_atomic(const std::string& new_tag, size_t new_capacity_bytes);
     void close_mapping();
-    void write_bytes(const std::vector<uint8_t>& payload);
+    void write_bytes_seqlock(const std::vector<uint8_t>& payload, uint32_t commit_seq_even);
 
+    std::string base_tag_name_;
     std::string tag_name_;
+    uint32_t generation_ = 1;
+    uint32_t commit_seq_ = 0;
     size_t capacity_bytes_ = 0;
     void* handle_ = nullptr;
     void* mapped_ptr_ = nullptr;

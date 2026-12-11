@@ -1,21 +1,53 @@
 #include "asm_kernel/l4a_chrono_dynamics.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 
 #ifdef ASM_KERNEL_HAS_CHRONO
 #include <chrono/core/ChMatrix.h>
-#include <chrono/functions/ChFunctionPoly.h>
+#include <chrono/functions/ChFunction.h>
 #include <chrono/physics/ChBody.h>
 #include <chrono/physics/ChLinkBushing.h>
 #include <chrono/physics/ChLinkMotorLinearPosition.h>
 #include <chrono/physics/ChSystemNSC.h>
-#ifdef ASM_KERNEL_HAS_OCCT
-#include <chrono_cascade/ChCascadeDocExtension.h>
-#endif
 #endif
 
 namespace asm_kernel {
+
+#ifdef ASM_KERNEL_HAS_CHRONO
+namespace {
+// C2-continuous 5th-order minimum-jerk rest-to-rest trajectory: s(u) = stroke * (10u^3 - 15u^4 + 6u^5)
+class MinJerkLinearFunction : public chrono::ChFunction {
+public:
+    MinJerkLinearFunction(double stroke_m, double move_time_s)
+        : stroke_m_(stroke_m), move_time_s_(std::max(move_time_s, 1e-4)) {}
+
+    MinJerkLinearFunction* Clone() const override { return new MinJerkLinearFunction(*this); }
+
+    double GetVal(double t) const override {
+        const double u = std::clamp(t / move_time_s_, 0.0, 1.0);
+        return stroke_m_ * (10.0 * u * u * u - 15.0 * u * u * u * u + 6.0 * u * u * u * u * u);
+    }
+
+    double GetDer(double t) const override {
+        if (t <= 0.0 || t >= move_time_s_) return 0.0;
+        const double u = t / move_time_s_;
+        return (stroke_m_ / move_time_s_) * (30.0 * u * u - 60.0 * u * u * u + 30.0 * u * u * u * u);
+    }
+
+    double GetDer2(double t) const override {
+        if (t <= 0.0 || t >= move_time_s_) return 0.0;
+        const double u = t / move_time_s_;
+        return (stroke_m_ / (move_time_s_ * move_time_s_)) * (60.0 * u - 180.0 * u * u + 120.0 * u * u * u);
+    }
+
+private:
+    double stroke_m_;
+    double move_time_s_;
+};
+} // namespace
+#endif
 
 struct ChronoDynamicsNative::Impl {};
 
@@ -82,10 +114,11 @@ std::vector<ChronoTimeSample> ChronoDynamicsNative::simulate_bushing_gantry(
         bushings.emplace_back(sup.support_id, bush);
     }
 
-    // Linear drive actuator motor along X
+    // Linear drive actuator motor along X with FREE guide constraint so ChLinkBushing carries transverse/tilt loads!
     auto motor = chrono_types::make_shared<ChLinkMotorLinearPosition>();
+    motor->SetGuideConstraint(ChLinkMotorLinear::GuideConstraint::FREE);
     motor->Initialize(body, ground, ChFrame<>(init_pos, QUNIT));
-    auto fn = chrono_types::make_shared<ChFunctionSine>(0.5 * stroke_mm * 1e-3, 0.5 / move_time_s);
+    auto fn = chrono_types::make_shared<MinJerkLinearFunction>(stroke_mm * 1e-3, move_time_s);
     motor->SetMotionFunction(fn);
     sys.AddLink(motor);
 
@@ -97,8 +130,10 @@ std::vector<ChronoTimeSample> ChronoDynamicsNative::simulate_bushing_gantry(
         ChronoTimeSample s;
         s.time_s = sys.GetChTime();
         const ChVector3d cur_p = body->GetPos();
+        const ChVector3d rot_vec = body->GetRot().GetRotVec();
         s.stroke_mm = (cur_p.x() - init_pos.x()) * 1e3;
         s.com_deflection_mm = {0.0, (cur_p.y() - init_pos.y()) * 1e3, (cur_p.z() - init_pos.z()) * 1e3};
+        s.com_tilt_mrad = {rot_vec.x() * 1e3, rot_vec.y() * 1e3, rot_vec.z() * 1e3};
         const double axial_force_n = motor->GetMotorForce();
         s.motor_torque_nm = axial_force_n * (lead_m / (2.0 * 3.141592653589793));
 

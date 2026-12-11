@@ -1,12 +1,12 @@
 /**
- * GPU Offscreen ID-Buffer Picker — Microsecond Exact B-Rep Face / Edge / Port Topological Picking.
+ * GPU Offscreen 32-bit ID-Buffer Picker — WebGL2 GLSL3 `flat` Exact B-Rep Face / Edge / Port Picking.
  *
- * Encodes 24-bit integer topology IDs directly in GPU shaders:
- *   bits [23..15] (9 bits)  -> instanceSlot (1..511)
- *   bits [14..13] (2 bits)  -> targetKind   (1 = B-Rep Face, 2 = B-Rep Edge, 3 = Port Anchor)
- *   bits [12..0]  (13 bits) -> brepId       (1..8191: OCCT face_id, edge_id, or port index)
+ * Encodes 32-bit integer topology IDs across RGBA8 with `NoBlending` & `flat` interpolation (zero interpolation drift!):
+ *   bits [31..20] (12 bits) -> instanceSlot (1..4095)
+ *   bits [19..18] (2 bits)  -> targetKind   (1 = B-Rep Face, 2 = B-Rep Edge, 3 = Port Anchor)
+ *   bits [17..0]  (18 bits) -> brepId       (1..262143: OCCT face_id, edge_id, or port index)
  *
- * Zero CPU triangle raycasting and zero cross-process IPC latency!
+ * Face pick meshes apply positive `polygonOffset` so coplanar B-Rep edge pick lines never Z-fight!
  */
 
 import * as THREE from "three";
@@ -16,56 +16,91 @@ export const KIND_FACE = 1;
 export const KIND_EDGE = 2;
 export const KIND_PORT = 3;
 
-const FACE_PICK_VERT = /* glsl */ `
-attribute float aBrepId;
-uniform float uInstanceSlot;
-uniform float uTargetKind;
-varying vec3 vEncodedColor;
+export const MAX_SLOT = 4095;
+export const MAX_BREP_ID = 262143;
 
-vec3 encode24(float slot, float kind, float bid) {
-  float code = floor(slot + 0.5) * 32768.0 + floor(kind + 0.5) * 8192.0 + floor(bid + 0.5);
-  float r = floor(code / 65536.0);
-  float rem = code - r * 65536.0;
-  float g = floor(rem / 256.0);
-  float b = rem - g * 256.0;
-  return vec3(r, g, b) / 255.0;
+export function encodeId32ToRgbaBytes(slot: number, kind: number, brepId: number): [number, number, number, number] {
+  const s = Math.max(0, Math.min(MAX_SLOT, Math.trunc(slot))) >>> 0;
+  const k = (Math.trunc(kind) & 3) >>> 0;
+  const b = Math.max(0, Math.min(MAX_BREP_ID, Math.trunc(brepId))) >>> 0;
+  const code = (((s << 20) >>> 0) | ((k << 18) >>> 0) | b) >>> 0;
+  return [(code >>> 24) & 0xff, (code >>> 16) & 0xff, (code >>> 8) & 0xff, code & 0xff];
+}
+
+export function decodeRgbaBytesToId32(r: number, g: number, b: number, a: number): {
+  code: number;
+  slot: number;
+  kindCode: number;
+  brepId: number;
+} {
+  const code = ((((r & 0xff) << 24) >>> 0) | ((g & 0xff) << 16) | ((b & 0xff) << 8) | (a & 0xff)) >>> 0;
+  return {
+    code,
+    slot: (code >>> 20) & 0xfff,
+    kindCode: (code >>> 18) & 0x03,
+    brepId: code & 0x3ffff,
+  };
+}
+
+const FACE_PICK_VERT_GLSL3 = /* glsl */ `
+in float aBrepId;
+uniform uint uInstanceSlot;
+uniform uint uTargetKind;
+flat out vec4 vEncodedRgba;
+
+vec4 encode32(uint slot, uint kind, uint bid) {
+  uint s = min(slot, 4095u);
+  uint k = kind & 3u;
+  uint b = min(bid, 262143u);
+  uint code = (s << 20u) | (k << 18u) | b;
+  float r = float((code >> 24u) & 255u) / 255.0;
+  float g = float((code >> 16u) & 255u) / 255.0;
+  float bl = float((code >> 8u) & 255u) / 255.0;
+  float a = float(code & 255u) / 255.0;
+  return vec4(r, g, bl, a);
 }
 
 void main() {
-  vEncodedColor = encode24(uInstanceSlot, uTargetKind, aBrepId);
+  uint bid = uint(max(0.0, floor(aBrepId + 0.5)));
+  vEncodedRgba = encode32(uInstanceSlot, uTargetKind, bid);
   gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
 }
 `;
 
-const PICK_FRAG = /* glsl */ `
-varying vec3 vEncodedColor;
-void main() {
-  gl_FragColor = vec4(vEncodedColor, 1.0);
-}
-`;
+const UNIFORM_PICK_VERT_GLSL3 = /* glsl */ `
+uniform uint uInstanceSlot;
+uniform uint uTargetKind;
+uniform uint uBrepId;
+flat out vec4 vEncodedRgba;
 
-const UNIFORM_PICK_VERT = /* glsl */ `
-uniform float uInstanceSlot;
-uniform float uTargetKind;
-uniform float uBrepId;
-varying vec3 vEncodedColor;
-
-vec3 encode24(float slot, float kind, float bid) {
-  float code = floor(slot + 0.5) * 32768.0 + floor(kind + 0.5) * 8192.0 + floor(bid + 0.5);
-  float r = floor(code / 65536.0);
-  float rem = code - r * 65536.0;
-  float g = floor(rem / 256.0);
-  float b = rem - g * 256.0;
-  return vec3(r, g, b) / 255.0;
+vec4 encode32(uint slot, uint kind, uint bid) {
+  uint s = min(slot, 4095u);
+  uint k = kind & 3u;
+  uint b = min(bid, 262143u);
+  uint code = (s << 20u) | (k << 18u) | b;
+  float r = float((code >> 24u) & 255u) / 255.0;
+  float g = float((code >> 16u) & 255u) / 255.0;
+  float bl = float((code >> 8u) & 255u) / 255.0;
+  float a = float(code & 255u) / 255.0;
+  return vec4(r, g, bl, a);
 }
 
 void main() {
-  vEncodedColor = encode24(uInstanceSlot, uTargetKind, uBrepId);
+  vEncodedRgba = encode32(uInstanceSlot, uTargetKind, uBrepId);
   #ifdef USE_INSTANCING
     gl_Position = projectionMatrix * modelViewMatrix * instanceMatrix * vec4(position, 1.0);
   #else
     gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
   #endif
+}
+`;
+
+const PICK_FRAG_GLSL3 = /* glsl */ `
+precision highp float;
+flat in vec4 vEncodedRgba;
+out vec4 fragColor;
+void main() {
+  fragColor = vEncodedRgba;
 }
 `;
 
@@ -88,11 +123,11 @@ export class IdBufferPicker {
       magFilter: THREE.NearestFilter,
       format: THREE.RGBAFormat,
       type: THREE.UnsignedByteType,
+      colorSpace: THREE.NoColorSpace,
       depthBuffer: true,
       stencilBuffer: false,
     });
     this.pickScene = new THREE.Scene();
-    this.pickScene.background = new THREE.Color(0x000000);
   }
 
   resize(width: number, height: number): void {
@@ -123,6 +158,10 @@ export class IdBufferPicker {
   }
 
   registerSlot(slot: number, record: SlotRecord): void {
+    if (slot < 1 || slot > MAX_SLOT) {
+      console.warn(`IdBufferPicker slot ${slot} exceeds 12-bit limit (${MAX_SLOT})`);
+      return;
+    }
     this.slotTable.set(slot, record);
   }
 
@@ -132,13 +171,19 @@ export class IdBufferPicker {
     matrixWorld: THREE.Matrix4
   ): THREE.Mesh {
     const mat = new THREE.ShaderMaterial({
-      vertexShader: FACE_PICK_VERT,
-      fragmentShader: PICK_FRAG,
+      glslVersion: THREE.GLSL3,
+      vertexShader: FACE_PICK_VERT_GLSL3,
+      fragmentShader: PICK_FRAG_GLSL3,
       uniforms: {
-        uInstanceSlot: { value: slot },
+        uInstanceSlot: { value: Math.min(slot, MAX_SLOT) },
         uTargetKind: { value: KIND_FACE },
       },
+      blending: THREE.NoBlending,
       side: THREE.DoubleSide,
+      // Push faces slightly back in depth buffer so B-Rep edge lines sit crisply in front with zero Z-fighting!
+      polygonOffset: true,
+      polygonOffsetFactor: 2,
+      polygonOffsetUnits: 2,
     });
     const mesh = new THREE.Mesh(geometry, mat);
     mesh.matrixAutoUpdate = false;
@@ -155,15 +200,18 @@ export class IdBufferPicker {
     matrixWorld: THREE.Matrix4
   ): THREE.LineSegments {
     const mat = new THREE.ShaderMaterial({
-      vertexShader: FACE_PICK_VERT,
-      fragmentShader: PICK_FRAG,
+      glslVersion: THREE.GLSL3,
+      vertexShader: FACE_PICK_VERT_GLSL3,
+      fragmentShader: PICK_FRAG_GLSL3,
       uniforms: {
-        uInstanceSlot: { value: slot },
+        uInstanceSlot: { value: Math.min(slot, MAX_SLOT) },
         uTargetKind: { value: KIND_EDGE },
       },
+      blending: THREE.NoBlending,
       depthTest: true,
     });
     const lines = new THREE.LineSegments(edgeGeometry, mat);
+    lines.renderOrder = 5;
     lines.matrixAutoUpdate = false;
     lines.matrix.copy(matrixWorld);
     lines.matrixWorld.copy(matrixWorld);
@@ -179,13 +227,15 @@ export class IdBufferPicker {
     matrixWorld: THREE.Matrix4
   ): THREE.Mesh {
     const mat = new THREE.ShaderMaterial({
-      vertexShader: UNIFORM_PICK_VERT,
-      fragmentShader: PICK_FRAG,
+      glslVersion: THREE.GLSL3,
+      vertexShader: UNIFORM_PICK_VERT_GLSL3,
+      fragmentShader: PICK_FRAG_GLSL3,
       uniforms: {
-        uInstanceSlot: { value: slot },
+        uInstanceSlot: { value: Math.min(slot, MAX_SLOT) },
         uTargetKind: { value: KIND_PORT },
-        uBrepId: { value: portIndex1Based },
+        uBrepId: { value: Math.min(portIndex1Based, MAX_BREP_ID) },
       },
+      blending: THREE.NoBlending,
       depthTest: false,
     });
     const mesh = new THREE.Mesh(sphereGeometry, mat);
@@ -210,10 +260,17 @@ export class IdBufferPicker {
     if (this.dirty) {
       const prevTarget = renderer.getRenderTarget();
       const prevTone = renderer.toneMapping;
+      const prevClearColor = new THREE.Color();
+      renderer.getClearColor(prevClearColor);
+      const prevClearAlpha = renderer.getClearAlpha();
+
       renderer.toneMapping = THREE.NoToneMapping;
       renderer.setRenderTarget(this.target);
+      renderer.setClearColor(0x000000, 0);
       renderer.clear(true, true, false);
       renderer.render(this.pickScene, camera);
+
+      renderer.setClearColor(prevClearColor, prevClearAlpha);
       renderer.setRenderTarget(prevTarget);
       renderer.toneMapping = prevTone;
       this.dirty = false;
@@ -231,7 +288,13 @@ export class IdBufferPicker {
     renderer.readRenderTargetPixels(this.target, px, py, 1, 1, this.pixelBuf);
     const pickTimeUs = Math.round((performance.now() - t0) * 1000);
 
-    const code = (this.pixelBuf[0] << 16) | (this.pixelBuf[1] << 8) | this.pixelBuf[2];
+    // Unsigned 32-bit reconstruction across R, G, B, A bytes
+    const { code, slot, kindCode, brepId } = decodeRgbaBytesToId32(
+      this.pixelBuf[0],
+      this.pixelBuf[1],
+      this.pixelBuf[2],
+      this.pixelBuf[3]
+    );
     if (code === 0) {
       return {
         kind: "none",
@@ -243,9 +306,6 @@ export class IdBufferPicker {
       };
     }
 
-    const slot = (code >> 15) & 0x1ff;
-    const kindCode = (code >> 13) & 0x03;
-    const brepId = code & 0x1fff;
     const rec = this.slotTable.get(slot);
     if (!rec) {
       return {

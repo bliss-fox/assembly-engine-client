@@ -13,11 +13,12 @@ import {
   ShieldAlert,
   Undo2,
 } from "lucide-react";
-import type { KernelHealth } from "../ipc/client";
+import type { KernelHealth, TauriKernelStatus } from "../ipc/client";
 import type { HistoryInfo } from "../types/engine";
 
 interface TopToolbarProps {
   health: KernelHealth | null;
+  sidecarStatus: TauriKernelStatus | null;
   history: HistoryInfo | null;
   busy: boolean;
   dragMode: boolean;
@@ -32,10 +33,12 @@ interface TopToolbarProps {
   onExportUsd: () => void;
   onExportReport: () => void;
   onSimulateCrash: () => void;
+  onRestartKernel: () => void;
 }
 
 export const TopToolbar: React.FC<TopToolbarProps> = ({
   health,
+  sidecarStatus,
   history,
   busy,
   dragMode,
@@ -50,6 +53,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
   onExportUsd,
   onExportReport,
   onSimulateCrash,
+  onRestartKernel,
 }) => {
   return (
     <header className="top-toolbar">
@@ -127,21 +131,38 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
       </div>
 
       <div className="toolbar-group">
-        <span className={`chip ${health?.ok ? "chip-ok" : "chip-err"}`}>
+        <span
+          className={`chip ${health?.ok ? "chip-ok" : "chip-err"}`}
+          title={sidecarStatus?.last_error ?? undefined}
+        >
           <Activity size={11} />
           {health?.ok
             ? `${health.backend} · PID ${health.pid} · ${health.transport}`
+            : sidecarStatus?.circuit_open
+            ? "Kernel Halted (Circuit Open)"
             : "Kernel Reconnecting..."}
         </span>
-        <button
-          className="btn btn-xs btn-warn"
-          disabled={busy || !health?.ok}
-          onClick={onSimulateCrash}
-          title="Test sidecar crash isolation & STM checkpoint recovery"
-        >
-          <ShieldAlert size={12} />
-          Crash-Test
-        </button>
+        {sidecarStatus?.circuit_open && (
+          <button
+            className="btn btn-xs btn-primary"
+            onClick={onRestartKernel}
+            title={sidecarStatus.last_error ?? "Restart Python microkernel sidecar"}
+          >
+            <RefreshCw size={11} />
+            Restart Kernel
+          </button>
+        )}
+        {health?.debug_crash_enabled && (
+          <button
+            className="btn btn-xs btn-warn"
+            disabled={busy || !health?.ok}
+            onClick={onSimulateCrash}
+            title="Test sidecar crash isolation & STM checkpoint recovery"
+          >
+            <ShieldAlert size={12} />
+            Crash-Test
+          </button>
+        )}
       </div>
     </header>
   );

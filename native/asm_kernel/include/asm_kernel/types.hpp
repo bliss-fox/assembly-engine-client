@@ -22,7 +22,7 @@ struct AsmkHeader {
     uint32_t count;
     uint32_t total_bytes;
     uint32_t timestamp_ms;
-    uint32_t reserved;
+    uint32_t commit_seq;  // Seqlock sequence: odd = writing, even = committed snapshot
 };
 
 struct AsmkMeshEntryHeader {

@@ -1,6 +1,8 @@
-"""L2 Exact 3D SE(3) Constraint Equations + Column-Pivoted QR / SVD Virtual Constraint Reducer.
+"""L2 3D SE(3) Constraint Equations + Column-Pivoted QR / SVD Virtual Constraint Reducer.
 
-Eliminates traditional CAD `Singular Matrix Error` by decomposing the analytical SE(3) Jacobian J(q):
+Eliminates traditional CAD `Singular Matrix Error` by decomposing the central-difference SE(3) Jacobian J(q)
+(automatically delegating rank-revealing QR/SVD to C++20 `asm_kernel` Eigen3 when compiled with Eigen support,
+else falling back transparently to `scipy.linalg.qr` / `scipy.linalg.svd`):
 - Linearly dependent rows whose residual lies within tolerance -> Virtual Redundant Constraints
   (e.g., dual parallel linear rails with 4 carriages: 15 redundant equations cleanly reduced!).
 - Linearly dependent rows whose residual is non-zero in the left nullspace -> Over-Constraint
@@ -15,6 +17,11 @@ from typing import Any
 
 import numpy as np
 from scipy.linalg import qr, svd
+
+try:
+    import asm_kernel as _native_cpp_kernel  # type: ignore[import-not-found]
+except Exception:
+    _native_cpp_kernel = None
 
 from ..domain.kinematics import KinematicCoupling, KinematicJoint
 from ..domain.math3d import (
@@ -640,6 +647,71 @@ def analyze_jacobian_and_reduce(
             singular_values=[],
             max_residual_mm=float(np.max(np.abs(residuals))) if m else 0.0,
             nullspace_basis=np.zeros((0, 0), dtype=np.float64),
+        )
+
+    # Optional native C++20 Eigen3 QR/SVD fast path when asm_kernel was built with ASM_KERNEL_WITH_EIGEN=ON
+    if (
+        _native_cpp_kernel is not None
+        and hasattr(_native_cpp_kernel, "has_eigen_support")
+        and _native_cpp_kernel.has_eigen_support()
+    ):
+        native_out = _native_cpp_kernel.reduce_jacobian_eigen(
+            np.ascontiguousarray(jac, dtype=np.float64).ravel().tolist(),
+            int(m),
+            int(n),
+            np.ascontiguousarray(residuals, dtype=np.float64).tolist(),
+            float(rank_rtol),
+            float(consistency_tol_mm),
+        )
+        rank = int(native_out.numerical_rank)
+        actual_dof = int(native_out.actual_dof)
+        _, _, vt_mat = svd(jac, full_matrices=True)
+        nullspace = vt_mat[rank:, :].T if actual_dof > 0 else np.zeros((n, 0), dtype=np.float64)
+        virtual_records = [
+            VirtualConstraintRecord(
+                constraint_id=metas[r_idx].constraint_id,
+                constraint_kind=metas[r_idx].constraint_kind,
+                eq_name=metas[r_idx].eq_name,
+                parent_instance_id=metas[r_idx].parent_instance_id,
+                child_instance_id=metas[r_idx].child_instance_id,
+                residual_mm=abs(float(residuals[r_idx])),
+            )
+            for r_idx in native_out.virtual_redundant_rows
+        ]
+        conflicts = []
+        for diag in native_out.overconstraint_conflicts:
+            active_rows = list(diag.involved_row_indices)
+            c_ids = list(dict.fromkeys(metas[r_idx].constraint_id for r_idx in active_rows))
+            pairs = list(
+                dict.fromkeys(
+                    (metas[r_idx].parent_instance_id, metas[r_idx].child_instance_id)
+                    for r_idx in active_rows
+                )
+            )
+            pair_str = ", ".join(f"{a}<->{b}" for a, b in pairs)
+            conflicts.append(
+                OverConstraintConflict(
+                    conflict_index=int(diag.conflict_index),
+                    residual_mm=float(diag.residual_mm),
+                    involved_constraint_ids=c_ids,
+                    involved_part_pairs=pairs,
+                    message=(
+                        f"Geometric over-constraint contradiction ({diag.residual_mm:.3f}mm) between {pair_str} "
+                        f"[{', '.join(c_ids)}]"
+                    ),
+                )
+            )
+        return JacobianReductionReport(
+            total_variables=n,
+            total_equations=m,
+            numerical_rank=rank,
+            actual_dof=actual_dof,
+            independent_row_indices=list(native_out.independent_rows),
+            virtual_redundant_constraints=virtual_records,
+            overconstraint_conflicts=conflicts,
+            singular_values=[float(v) for v in native_out.singular_values],
+            max_residual_mm=float(np.max(np.abs(residuals))) if m else 0.0,
+            nullspace_basis=nullspace,
         )
 
     # 1. Full SVD: J = U * diag(S) * Vt

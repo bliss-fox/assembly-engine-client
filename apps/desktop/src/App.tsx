@@ -4,7 +4,7 @@ import { InspectorPanel, type InspectorTab } from "./components/InspectorPanel";
 import { TimelineScrubber } from "./components/TimelineScrubber";
 import { TopToolbar } from "./components/TopToolbar";
 import { ViewportHud } from "./components/ViewportHud";
-import { EngineClient, type KernelHealth } from "./ipc/client";
+import { EngineClient, type KernelHealth, type TauriKernelStatus } from "./ipc/client";
 import type {
   ComputeCapabilities,
   CorridorReport,
@@ -27,8 +27,10 @@ export const App: React.FC = () => {
   const viewportRef = useRef<CadViewport | null>(null);
   const lastMeshRevRef = useRef<number>(-1);
   const lastPoseRevRef = useRef<number>(-1);
+  const lastDocRevRef = useRef<number>(-1);
 
   const [health, setHealth] = useState<KernelHealth | null>(null);
+  const [sidecarStatus, setSidecarStatus] = useState<TauriKernelStatus | null>(null);
   const [snapshot, setSnapshot] = useState<EngineStateSnapshot | null>(null);
   const [busy, setBusy] = useState(false);
   const [toast, setToast] = useState<{ text: string; isError?: boolean } | null>(null);
@@ -64,6 +66,18 @@ export const App: React.FC = () => {
   const [l4bMonteCarlo, setL4bMonteCarlo] = useState<L4BMonteCarloResult | null>(null);
 
   const dragInFlightRef = useRef(false);
+  const scrubInFlightRef = useRef(false);
+  const pendingScrubRef = useRef<{ jointId: string; value: number } | null>(null);
+  const dynamicsFrameIdxRef = useRef(0);
+  const sweepFractionRef = useRef(0);
+
+  useEffect(() => {
+    dynamicsFrameIdxRef.current = dynamicsFrameIdx;
+  }, [dynamicsFrameIdx]);
+
+  useEffect(() => {
+    sweepFractionRef.current = sweepFraction;
+  }, [sweepFraction]);
 
   const [stats, setStats] = useState<ViewportStats>({
     rendererLabel: "Initializing...",
@@ -86,6 +100,25 @@ export const App: React.FC = () => {
   const applySnapshotAndStreams = useCallback(async (next: EngineStateSnapshot, forceMeshes = false) => {
     setSnapshot(next);
     const vp = viewportRef.current;
+
+    // Clear stale L2/L3/L4 UI reports & 3D overlays whenever the STM document revision changes!
+    const nextDocRev = next.document.revision;
+    if (lastDocRevRef.current !== -1 && nextDocRev !== lastDocRevRef.current) {
+      setSweepPlaying(false);
+      setDynamicsPlaying(false);
+      setLastSolve(null);
+      setLastSweep(null);
+      setStaticReport(null);
+      setSweptReport(null);
+      setCorridorReport(null);
+      setDynamicsResult(null);
+      setL4bInsertion(null);
+      setL4bMonteCarlo(null);
+      vp?.setVerificationOverlays({});
+      vp?.setReactionForceVectors(null);
+    }
+    lastDocRevRef.current = nextDocRev;
+
     if (!vp) return;
 
     const meshRev = next.shm.mesh_revision;
@@ -169,27 +202,44 @@ export const App: React.FC = () => {
     [dynamicsResult, refreshPosesOnly]
   );
 
-  // Live L4-A Timeline playback loop (updates 3D poses via <5KB stream + live 3D force arrows + τ-ω dot!)
+  // Live L4-A Timeline playback loop (strictly serialized recursive timeout — zero overlapping RPCs!)
   useEffect(() => {
     if (!dynamicsPlaying || !dynamicsResult || dynamicsResult.frames.length < 2) return;
-    let idx = dynamicsFrameIdx;
-    const timer = window.setInterval(async () => {
+    let cancelled = false;
+    let timerId = 0;
+    let idx = dynamicsFrameIdxRef.current;
+
+    const tick = async () => {
+      if (cancelled) return;
       idx = (idx + 1) % dynamicsResult.frames.length;
       try {
         await seekDynamicsFrame(idx, dynamicsResult);
       } catch {
-        setDynamicsPlaying(false);
+        if (!cancelled) setDynamicsPlaying(false);
+        return;
       }
-    }, 65);
-    return () => window.clearInterval(timer);
+      if (!cancelled) {
+        timerId = window.setTimeout(tick, 65);
+      }
+    };
+
+    timerId = window.setTimeout(tick, 65);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timerId);
+    };
   }, [dynamicsPlaying, dynamicsResult, seekDynamicsFrame]);
 
-  // Smooth 0% -> 100% Sweep playback loop using <5KB ASMK pose stream!
+  // Smooth 0% -> 100% Sweep playback loop (strictly serialized recursive timeout!)
   useEffect(() => {
     if (!sweepPlaying || !lastSweep || lastSweep.frames.length < 2) return;
-    let idx = Math.round(sweepFraction * (lastSweep.frames.length - 1));
+    let cancelled = false;
+    let timerId = 0;
+    let idx = Math.round(sweepFractionRef.current * (lastSweep.frames.length - 1));
     let dir = 1;
-    const timer = window.setInterval(async () => {
+
+    const tick = async () => {
+      if (cancelled) return;
       idx += dir;
       if (idx >= lastSweep.frames.length - 1) {
         idx = lastSweep.frames.length - 1;
@@ -200,13 +250,23 @@ export const App: React.FC = () => {
       }
       try {
         const res = await client.applySweepFrame(idx);
+        if (cancelled) return;
         setSweepFraction(res.frame.fraction);
         await refreshPosesOnly(res.shm.pose_tag);
       } catch {
-        setSweepPlaying(false);
+        if (!cancelled) setSweepPlaying(false);
+        return;
       }
-    }, 90);
-    return () => window.clearInterval(timer);
+      if (!cancelled) {
+        timerId = window.setTimeout(tick, 90);
+      }
+    };
+
+    timerId = window.setTimeout(tick, 90);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timerId);
+    };
   }, [sweepPlaying, lastSweep, refreshPosesOnly]);
 
   // Kernel heartbeat & automatic crash-recovery synchronization
@@ -215,6 +275,16 @@ export const App: React.FC = () => {
     let lastPid: number | null = null;
 
     const poll = async () => {
+      if (client.isTauri) {
+        const st = await client.getTauriKernelStatus();
+        if (!cancelled && st) {
+          setSidecarStatus(st);
+          if (st.circuit_open && st.last_error) {
+            setHealth(null);
+            return;
+          }
+        }
+      }
       try {
         const h = await client.health();
         if (cancelled) return;
@@ -280,36 +350,42 @@ export const App: React.FC = () => {
           await applySnapshotAndStreams(st);
           showNotice(`STM Redo → rev ${st.document.revision}`);
         });
-      } else if (ev.key.toLowerCase() === "f" && snapshot) {
+      } else if ((ev.key.toLowerCase() === "f" || ev.key.toLowerCase() === "r") && snapshot) {
         const mates = Object.values(snapshot.document.mates);
-        const targetMate = mates[mates.length - 1];
+        const targetMate =
+          (selectedInstanceId
+            ? mates.find(
+                (m) =>
+                  m.child_instance_id === selectedInstanceId ||
+                  m.parent_instance_id === selectedInstanceId
+              )
+            : undefined) ?? mates[mates.length - 1];
         if (targetMate) {
+          const isFlip = ev.key.toLowerCase() === "f";
           runAction(async () => {
-            const st = await client.adjustMate(targetMate.mate_id, { flip_toggle: true });
+            const st = await client.adjustMate(
+              targetMate.mate_id,
+              isFlip ? { flip_toggle: true } : { delta_rotation_deg: 90 }
+            );
             await applySnapshotAndStreams(st);
-            showNotice(`Flipped mate ${targetMate.child_instance_id}`);
-          });
-        }
-      } else if (ev.key.toLowerCase() === "r" && snapshot) {
-        const mates = Object.values(snapshot.document.mates);
-        const targetMate = mates[mates.length - 1];
-        if (targetMate) {
-          runAction(async () => {
-            const st = await client.adjustMate(targetMate.mate_id, { delta_rotation_deg: 90 });
-            await applySnapshotAndStreams(st);
-            showNotice(`Rotated mate +90°`);
+            showNotice(
+              isFlip
+                ? `Flipped mate ${targetMate.child_instance_id}`
+                : `Rotated mate ${targetMate.child_instance_id} +90°`
+            );
           });
         }
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [applySnapshotAndStreams, runAction, showNotice, snapshot]);
+  }, [applySnapshotAndStreams, runAction, selectedInstanceId, showNotice, snapshot]);
 
   return (
     <div className="workbench-root">
       <TopToolbar
         health={health}
+        sidecarStatus={sidecarStatus}
         history={snapshot?.history ?? null}
         busy={busy}
         dragMode={dragMode}
@@ -421,6 +497,13 @@ export const App: React.FC = () => {
             showNotice("Simulated kernel crash — sidecar watchdog will restore STM snapshot...");
           })
         }
+        onRestartKernel={() =>
+          runAction(async () => {
+            const st = await client.restartTauriKernel();
+            if (st) setSidecarStatus(st);
+            showNotice("Restarting local microkernel sidecar...");
+          })
+        }
       />
 
       <main className="workbench-body">
@@ -493,7 +576,6 @@ export const App: React.FC = () => {
           pickedTarget={pickedTarget}
           busy={busy}
           lastSolve={lastSolve}
-          lastSweep={lastSweep}
           sweepPlaying={sweepPlaying}
           sweepFraction={sweepFraction}
           staticReport={staticReport}
@@ -582,13 +664,25 @@ export const App: React.FC = () => {
           onScrubDrive={(jointId, value, fraction) => {
             setSweepPlaying(false);
             setSweepFraction(fraction);
-            client
-              .solveKinematics({ [jointId]: value })
-              .then(async (res) => {
-                setLastSolve(res.solve);
-                await refreshPosesOnly(res.shm.pose_tag);
-              })
-              .catch(() => {});
+            pendingScrubRef.current = { jointId, value };
+            if (scrubInFlightRef.current) return;
+            const drain = async () => {
+              scrubInFlightRef.current = true;
+              try {
+                while (pendingScrubRef.current) {
+                  const next = pendingScrubRef.current;
+                  pendingScrubRef.current = null;
+                  const res = await client.solveKinematics({ [next.jointId]: next.value });
+                  setLastSolve(res.solve);
+                  await refreshPosesOnly(res.shm.pose_tag);
+                }
+              } catch {
+                pendingScrubRef.current = null;
+              } finally {
+                scrubInFlightRef.current = false;
+              }
+            };
+            void drain();
           }}
           onToggleSweepPlay={() => {
             if (sweepPlaying) {
@@ -722,9 +816,9 @@ export const App: React.FC = () => {
               );
             })
           }
-          onConfigureRemoteOffload={(url, enabled) =>
+          onConfigureRemoteOffload={(url, enabled, authToken) =>
             runAction(async () => {
-              const caps = await client.configureRemoteOffload(url, enabled);
+              const caps = await client.configureRemoteOffload(url, enabled, authToken);
               setComputeCaps(caps);
               showNotice(
                 caps.remote_offload_enabled

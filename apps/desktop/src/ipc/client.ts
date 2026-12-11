@@ -44,23 +44,99 @@ export interface KernelHealth {
   pid: number;
   uptime_s: number;
   backend: string;
+  debug_crash_enabled?: boolean;
   revision: number;
   transport: "tauri-shm" | "local-http-binary";
 }
 
+export interface TauriKernelStatus {
+  running: boolean;
+  pid: number | null;
+  restart_count: number;
+  rpc_url: string;
+  auth_token: string;
+  mesh_tag: string;
+  pose_tag: string;
+  circuit_open: boolean;
+  last_error: string | null;
+}
+
 export class EngineClient {
-  private readonly baseUrl: string;
+  private baseUrl: string;
+  private authToken: string | null;
+  private authPromise: Promise<void> | null = null;
+  private authLoaded = false;
 
   constructor(baseUrl = "http://127.0.0.1:18420") {
     this.baseUrl = baseUrl;
+    const envToken = (import.meta as unknown as { env?: Record<string, string | undefined> }).env
+      ?.VITE_ASM_ENGINE_TOKEN;
+    this.authToken = envToken && envToken.trim().length > 0 ? envToken.trim() : null;
   }
 
   get isTauri(): boolean {
     return typeof window !== "undefined" && Boolean(window.__TAURI_INTERNALS__?.invoke);
   }
 
+  private ensureAuth(): Promise<void> {
+    if (this.authLoaded || !this.isTauri || !window.__TAURI_INTERNALS__) {
+      this.authLoaded = true;
+      return Promise.resolve();
+    }
+    if (!this.authPromise) {
+      this.authPromise = window.__TAURI_INTERNALS__
+        .invoke<TauriKernelStatus>("kernel_status")
+        .then((status) => {
+          if (status?.rpc_url) {
+            this.baseUrl = status.rpc_url;
+          }
+          if (status?.auth_token) {
+            this.authToken = status.auth_token;
+          }
+          this.authLoaded = true;
+        })
+        .catch(() => {
+          // Allow future calls to retry rather than permanently locking out auth
+          this.authPromise = null;
+        });
+    }
+    return this.authPromise;
+  }
+
+  async getTauriKernelStatus(): Promise<TauriKernelStatus | null> {
+    if (!this.isTauri || !window.__TAURI_INTERNALS__) return null;
+    try {
+      const st = await window.__TAURI_INTERNALS__.invoke<TauriKernelStatus>("kernel_status");
+      if (st?.rpc_url) this.baseUrl = st.rpc_url;
+      if (st?.auth_token) {
+        this.authToken = st.auth_token;
+        this.authLoaded = true;
+      }
+      return st;
+    } catch {
+      return null;
+    }
+  }
+
+  async restartTauriKernel(): Promise<TauriKernelStatus | null> {
+    if (!this.isTauri || !window.__TAURI_INTERNALS__) return null;
+    return window.__TAURI_INTERNALS__.invoke<TauriKernelStatus>("restart_kernel");
+  }
+
+  private buildHeaders(extra: Record<string, string> = {}): Record<string, string> {
+    const headers: Record<string, string> = { ...extra };
+    if (this.authToken) {
+      headers["X-Asmk-Token"] = this.authToken;
+    }
+    return headers;
+  }
+
   async health(): Promise<KernelHealth> {
-    const res = await fetch(`${this.baseUrl}/health`, { cache: "no-store" });
+    await this.ensureAuth();
+    const res = await fetch(`${this.baseUrl}/health`, {
+      cache: "no-store",
+      headers: this.buildHeaders(),
+    });
     if (!res.ok) {
       throw new Error(`Kernel health check failed (${res.status})`);
     }
@@ -72,9 +148,10 @@ export class EngineClient {
   }
 
   async rpc<T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> {
+    await this.ensureAuth();
     const res = await fetch(`${this.baseUrl}/rpc`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: this.buildHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify({ method, params }),
     });
     const payload = await res.json();
@@ -85,25 +162,33 @@ export class EngineClient {
   }
 
   async fetchMeshBundle(meshTag?: string): Promise<DecodedMeshBundle> {
+    await this.ensureAuth();
     if (this.isTauri && window.__TAURI_INTERNALS__) {
       const raw = await window.__TAURI_INTERNALS__.invoke<ArrayBuffer>("read_shm_meshes", {
         tag: meshTag ?? null,
       });
       return decodeMeshBundle(raw);
     }
-    const res = await fetch(`${this.baseUrl}/stream/meshes`, { cache: "no-store" });
+    const res = await fetch(`${this.baseUrl}/stream/meshes`, {
+      cache: "no-store",
+      headers: this.buildHeaders(),
+    });
     if (!res.ok) throw new Error(`Mesh stream failed (${res.status})`);
     return decodeMeshBundle(await res.arrayBuffer());
   }
 
   async fetchPoseStream(poseTag?: string): Promise<DecodedPoseStream> {
+    await this.ensureAuth();
     if (this.isTauri && window.__TAURI_INTERNALS__) {
       const raw = await window.__TAURI_INTERNALS__.invoke<ArrayBuffer>("read_shm_poses", {
         tag: poseTag ?? null,
       });
       return decodePoseStream(raw);
     }
-    const res = await fetch(`${this.baseUrl}/stream/poses`, { cache: "no-store" });
+    const res = await fetch(`${this.baseUrl}/stream/poses`, {
+      cache: "no-store",
+      headers: this.buildHeaders(),
+    });
     if (!res.ok) throw new Error(`Pose stream failed (${res.status})`);
     return decodePoseStream(await res.arrayBuffer());
   }
@@ -214,10 +299,15 @@ export class EngineClient {
     return this.rpc("get_compute_capabilities");
   }
 
-  configureRemoteOffload(remoteUrl: string | null, enabled: boolean): Promise<ComputeCapabilities> {
+  configureRemoteOffload(
+    remoteUrl: string | null,
+    enabled: boolean,
+    authToken?: string | null
+  ): Promise<ComputeCapabilities> {
     return this.rpc("configure_remote_offload", {
       remote_url: remoteUrl,
       enabled,
+      auth_token: authToken ?? null,
     });
   }
 

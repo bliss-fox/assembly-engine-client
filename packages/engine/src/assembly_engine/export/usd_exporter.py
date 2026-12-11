@@ -1,7 +1,13 @@
-"""Pixar OpenUSD (`pxr`) Scene Exporter for Assembly Engine Client (Z-Up, Millimeter MetersPerUnit=0.001)."""
+"""Pixar OpenUSD (`pxr`) Scene Exporter for Assembly Engine Client (Z-Up, Millimeter MetersPerUnit=0.001).
+
+Uses USD internal prototype referencing + `SetInstanceable(True)` under `/Assembly/Prototypes`
+so repeated standard fasteners & multi-instance parts share a single mesh prototype instead of
+duplicating geometry data across every instance prim.
+"""
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import re
 from typing import Any
@@ -12,11 +18,17 @@ from ..domain.scene_graph import AssemblyDocument
 from ..kernel.occt_backend import VisualPickingMesh
 
 
-def _safe_prim_name(raw: str) -> str:
+def _safe_prim_name(raw: str, used: set[str]) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9_]", "_", raw.strip())
     if not cleaned or cleaned[0].isdigit():
         cleaned = "P_" + cleaned
-    return cleaned
+    candidate = cleaned
+    suffix = 2
+    while candidate in used:
+        candidate = f"{cleaned}_{suffix}"
+        suffix += 1
+    used.add(candidate)
+    return candidate
 
 
 def _hex_to_rgb(hex_color: str) -> tuple[float, float, float]:
@@ -34,10 +46,11 @@ def export_assembly_to_usd(
     """Export placed assembly scene graph & exact OCCT visual meshes to a standard OpenUSD (.usda/.usdc) stage."""
     out = Path(output_path).resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
-    if out.exists():
-        out.unlink()
+    tmp_out = out.with_name(f".{out.stem}.tmp{out.suffix}")
+    if tmp_out.exists():
+        tmp_out.unlink()
 
-    stage = Usd.Stage.CreateNew(str(out))
+    stage = Usd.Stage.CreateNew(str(tmp_out))
     UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
     UsdGeom.SetStageMetersPerUnit(stage, 0.001)  # Millimeters
 
@@ -48,27 +61,31 @@ def export_assembly_to_usd(
     root_prim.CreateAttribute("assemblyEngine:name", Sdf.ValueTypeNames.String).Set(doc.name)
     root_prim.CreateAttribute("assemblyEngine:revision", Sdf.ValueTypeNames.Int).Set(doc.revision)
 
-    # Define reusable prototype meshes under /Assembly/Prototypes
+    # 1. Define reusable prototype meshes ONCE per PartDefinition under /Assembly/Prototypes
     UsdGeom.Scope.Define(stage, "/Assembly/Prototypes")
-    exported_instances = 0
-    total_triangles = 0
+    used_proto_names: set[str] = set()
+    proto_paths: dict[str, str] = {}
+    proto_tris: dict[str, int] = {}
 
-    for inst_id, inst in sorted(doc.instances.items()):
-        if not inst.visible:
+    visible_def_ids = sorted(
+        {
+            inst.definition_id
+            for inst in doc.instances.values()
+            if inst.visible and inst.definition_id in doc.definitions and inst.definition_id in visual_meshes
+        }
+    )
+
+    for def_id in visible_def_ids:
+        defn = doc.definitions[def_id]
+        mesh_data = visual_meshes[def_id]
+        if mesh_data.triangle_count == 0:
             continue
-        defn = doc.definitions.get(inst.definition_id)
-        mesh_data = visual_meshes.get(inst.definition_id)
-        if defn is None or mesh_data is None or mesh_data.triangle_count == 0:
-            continue
 
-        prim_path = f"/Assembly/{_safe_prim_name(inst_id)}"
-        xf = UsdGeom.Xform.Define(stage, prim_path)
-        tx, ty, tz = inst.transform.translation_mm
-        qx, qy, qz, qw = inst.transform.quaternion_xyzw
-        xf.AddTranslateOp().Set(Gf.Vec3d(tx, ty, tz))
-        xf.AddOrientOp().Set(Gf.Quatf(qw, qx, qy, qz))
+        proto_name = _safe_prim_name(def_id, used_proto_names)
+        proto_path = f"/Assembly/Prototypes/{proto_name}"
+        proto_xform = UsdGeom.Xform.Define(stage, proto_path)
+        mesh_prim = UsdGeom.Mesh.Define(stage, f"{proto_path}/Geometry")
 
-        mesh_prim = UsdGeom.Mesh.Define(stage, f"{prim_path}/Geometry")
         pts = [Gf.Vec3f(float(p[0]), float(p[1]), float(p[2])) for p in mesh_data.positions]
         norms = [Gf.Vec3f(float(n[0]), float(n[1]), float(n[2])) for n in mesh_data.normals]
         tri_count = mesh_data.triangle_count
@@ -84,8 +101,37 @@ def export_assembly_to_usd(
         rgb = _hex_to_rgb(defn.color_hex)
         mesh_prim.GetDisplayColorAttr().Set(Vt.Vec3fArray([Gf.Vec3f(*rgb)]))
 
-        # Preserve engineering provenance metadata on USD prim
+        # Keep prototype itself hidden from root rendering; referenced by placed instances below
+        UsdGeom.Imageable(proto_xform.GetPrim()).MakeInvisible()
+        proto_paths[def_id] = proto_path
+        proto_tris[def_id] = tri_count
+
+    # 2. Place every visible PartInstance referencing its shared prototype (instanceable!)
+    used_inst_names: set[str] = {"Prototypes"}
+    exported_instances = 0
+    total_triangles = 0
+
+    for inst_id, inst in sorted(doc.instances.items()):
+        if not inst.visible:
+            continue
+        defn = doc.definitions.get(inst.definition_id)
+        proto_path = proto_paths.get(inst.definition_id)
+        if defn is None or proto_path is None:
+            continue
+
+        prim_path = f"/Assembly/{_safe_prim_name(inst_id, used_inst_names)}"
+        xf = UsdGeom.Xform.Define(stage, prim_path)
+        tx, ty, tz = inst.transform.translation_mm
+        qx, qy, qz, qw = inst.transform.quaternion_xyzw
+        xf.AddTranslateOp().Set(Gf.Vec3d(tx, ty, tz))
+        xf.AddOrientOp().Set(Gf.Quatf(qw, qx, qy, qz))
+
         p = xf.GetPrim()
+        p.GetReferences().AddInternalReference(Sdf.Path(proto_path))
+        p.SetInstanceable(True)
+        UsdGeom.Imageable(p).MakeVisible()
+
+        # Preserve engineering provenance metadata on USD instance prim
         p.CreateAttribute("assemblyEngine:instanceId", Sdf.ValueTypeNames.String).Set(inst_id)
         p.CreateAttribute("assemblyEngine:definitionId", Sdf.ValueTypeNames.String).Set(inst.definition_id)
         p.CreateAttribute("assemblyEngine:material", Sdf.ValueTypeNames.String).Set(defn.material_name)
@@ -95,14 +141,18 @@ def export_assembly_to_usd(
         )
 
         exported_instances += 1
-        total_triangles += tri_count
+        total_triangles += proto_tris[inst.definition_id]
 
     stage.GetRootLayer().Save()
+    del stage
+    os.replace(tmp_out, out)
+
     return {
         "output_path": str(out),
         "format": "OpenUSD",
         "up_axis": "Z",
         "meters_per_unit": 0.001,
+        "prototype_count": len(proto_paths),
         "exported_instances": exported_instances,
         "total_triangles": total_triangles,
         "file_size_bytes": out.stat().st_size,

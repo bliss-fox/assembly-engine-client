@@ -8,7 +8,6 @@ import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import type { DecodedMeshBundle, DecodedPickingMesh, DecodedPoseStream } from "../ipc/binaryProtocol";
 import type {
   AssemblyDocument,
-  PartDefinition,
   PartInstance,
   PickedTarget,
   PortDatum,
@@ -53,6 +52,7 @@ export class CadViewport {
   private readonly defGeometries = new Map<string, { meshGeo: THREE.BufferGeometry; edgeGeo: THREE.BufferGeometry; raw: DecodedPickingMesh }>();
   private readonly instanceVisuals = new Map<string, { mesh?: THREE.Mesh; edges?: THREE.LineSegments; pickMesh?: THREE.Mesh; pickEdges?: THREE.LineSegments; portGroup?: THREE.Group; portPickMeshes?: THREE.Mesh[] }>();
   private readonly instancedGroups = new Map<string, { instMesh: THREE.InstancedMesh; memberIds: string[] }>();
+  private readonly hiddenZeroMatrix = new THREE.Matrix4().makeScale(0, 0, 0);
 
   private currentDoc: AssemblyDocument | null = null;
   private showPorts = true;
@@ -65,6 +65,8 @@ export class CadViewport {
     offset: THREE.Vector3;
   } | null = null;
   private readonly raycaster = new THREE.Raycaster();
+  private pendingHoverCoords: { x: number; y: number; width: number; height: number } | null = null;
+  private hoverRafId = 0;
 
   private hoverTarget: PickedTarget | null = null;
   private selectedTarget: PickedTarget | null = null;
@@ -73,7 +75,7 @@ export class CadViewport {
   private frameCounter = 0;
   private lastFpsTick = performance.now();
   private currentFps = 60;
-  private rendererLabel = "WebGL2 PBR";
+  private rendererLabel = "WebGL2 PBR · 32-bit ID-Buf";
 
   private readonly portSphereGeo = new THREE.SphereGeometry(2.6, 16, 12);
   private readonly portPickSphereGeo = new THREE.SphereGeometry(4.2, 12, 10);
@@ -123,8 +125,7 @@ export class CadViewport {
     this.renderer.toneMappingExposure = 1.15;
     container.appendChild(this.renderer.domElement);
 
-    const hasWebGpu = typeof navigator !== "undefined" && "gpu" in navigator;
-    this.rendererLabel = hasWebGpu ? "WebGPU Ready · WebGL2 ID-Buf" : "WebGL2 PBR · ID-Buf";
+    this.rendererLabel = "WebGL2 PBR · 32-bit ID-Buf";
 
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     this.controls.enableDamping = true;
@@ -202,13 +203,25 @@ export class CadViewport {
     }
 
     if (ev.buttons !== 0) return; // Don't pick while orbiting
+    // Throttle hover readRenderTargetPixels to at most once per animation frame to avoid GPU pipeline stalls!
+    this.pendingHoverCoords = { x, y, width: rect.width, height: rect.height };
+    if (this.hoverRafId === 0) {
+      this.hoverRafId = requestAnimationFrame(this.flushHoverPick);
+    }
+  };
+
+  private readonly flushHoverPick = (): void => {
+    this.hoverRafId = 0;
+    const coords = this.pendingHoverCoords;
+    this.pendingHoverCoords = null;
+    if (!coords) return;
     const target = this.picker.pickAtCssCoords(
       this.renderer,
       this.camera,
-      x,
-      y,
-      rect.width,
-      rect.height
+      coords.x,
+      coords.y,
+      coords.width,
+      coords.height
     );
     const changed =
       !this.hoverTarget ||
@@ -353,6 +366,21 @@ export class CadViewport {
     }
   }
 
+  private syncPickerVisibility(): void {
+    for (const vis of this.instanceVisuals.values()) {
+      const partVisible = vis.mesh ? vis.mesh.visible : true;
+      if (vis.pickEdges) {
+        vis.pickEdges.visible = partVisible && this.showEdges;
+      }
+      if (vis.portPickMeshes) {
+        for (const pm of vis.portPickMeshes) {
+          pm.visible = partVisible && this.showPorts;
+        }
+      }
+    }
+    this.picker.markDirty();
+  }
+
   setDisplayOptions(opts: { showPorts?: boolean; showEdges?: boolean; wireframe?: boolean }): void {
     if (opts.showPorts !== undefined) {
       this.showPorts = opts.showPorts;
@@ -361,6 +389,9 @@ export class CadViewport {
     if (opts.showEdges !== undefined) {
       this.showEdges = opts.showEdges;
       this.edgeRoot.visible = this.showEdges;
+    }
+    if (opts.showPorts !== undefined || opts.showEdges !== undefined) {
+      this.syncPickerVisibility();
     }
     if (opts.wireframe !== undefined) {
       this.wireframe = opts.wireframe;
@@ -554,8 +585,8 @@ export class CadViewport {
 
     this.edgeRoot.visible = this.showEdges;
     this.portRoot.visible = this.showPorts;
+    this.syncPickerVisibility();
     this.rebuildHighlight();
-    this.picker.markDirty();
   }
 
   /** Fast-path pose update from ~5KB ASMK pose stream without re-uploading any mesh geometry! */
@@ -583,7 +614,7 @@ export class CadViewport {
         if (vis.pickEdges) {
           vis.pickEdges.matrix.copy(matWorld);
           vis.pickEdges.matrixWorld.copy(matWorld);
-          vis.pickEdges.visible = pose.visible;
+          vis.pickEdges.visible = pose.visible && this.showEdges;
         }
         if (vis.portGroup) {
           vis.portGroup.matrix.copy(matWorld);
@@ -602,19 +633,22 @@ export class CadViewport {
                 .multiply(new THREE.Matrix4().makeTranslation(p.origin_mm[0], p.origin_mm[1], p.origin_mm[2]));
               pm.matrix.copy(portMat);
               pm.matrixWorld.copy(portMat);
+              pm.visible = pose.visible && this.showPorts;
             });
           }
         }
       }
     }
 
-    // Update hardware-instanced matrices too
+    // Update hardware-instanced matrices too (collapse hidden instances cleanly via zero-scale matrix)
     for (const group of this.instancedGroups.values()) {
       let dirty = false;
       group.memberIds.forEach((id, idx) => {
         const pose = poseStream.poses.get(id);
         if (!pose) return;
-        const m = this.matrixFromTransform(pose.translation, pose.quaternion);
+        const m = pose.visible
+          ? this.matrixFromTransform(pose.translation, pose.quaternion)
+          : this.hiddenZeroMatrix;
         group.instMesh.setMatrixAt(idx, m);
         dirty = true;
       });
@@ -760,12 +794,24 @@ export class CadViewport {
   }
 
   private clearGroup(group: THREE.Group): void {
+    const disposeTransientGeos =
+      group === this.highlightRoot ||
+      group === this.overlayRoot ||
+      group === this.forceVectorRoot ||
+      group === this.portRoot;
     while (group.children.length > 0) {
       const child = group.children[0];
       group.remove(child);
       child.traverse((obj) => {
         const m = obj as THREE.Mesh | THREE.LineSegments;
-        if ((group === this.highlightRoot || group === this.overlayRoot || group === this.forceVectorRoot) && m.geometry) {
+        // Dispose transient geometries (including ArrowHelper line/cone geometries in portRoot!),
+        // while preserving shared port sphere templates and per-definition B-Rep geometries.
+        if (
+          disposeTransientGeos &&
+          m.geometry &&
+          m.geometry !== this.portSphereGeo &&
+          m.geometry !== this.portPickSphereGeo
+        ) {
           m.geometry.dispose();
         }
         if (m.material) {
@@ -799,11 +845,21 @@ export class CadViewport {
 
   dispose(): void {
     cancelAnimationFrame(this.rafId);
+    if (this.hoverRafId !== 0) {
+      cancelAnimationFrame(this.hoverRafId);
+      this.hoverRafId = 0;
+    }
     this.resizeObserver.disconnect();
     const el = this.renderer.domElement;
     el.removeEventListener("pointermove", this.handlePointerMove);
     el.removeEventListener("pointerdown", this.handlePointerDown);
     el.removeEventListener("pointerup", this.handlePointerUp);
+    this.clearGroup(this.partRoot);
+    this.clearGroup(this.edgeRoot);
+    this.clearGroup(this.portRoot);
+    this.clearGroup(this.highlightRoot);
+    this.clearGroup(this.overlayRoot);
+    this.clearGroup(this.forceVectorRoot);
     this.controls.dispose();
     this.picker.dispose();
     for (const entry of this.defGeometries.values()) {

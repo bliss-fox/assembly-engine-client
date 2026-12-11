@@ -15,7 +15,6 @@ dependencies = [
     "python-fcl>=0.7.0",
     "warp-lang>=1.6.0",
     "usd-core>=24.0",
-    "websockets>=14.0",
 ]
 
 [project.optional-dependencies]

@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import math
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, TypeVar
 import uuid
 
 import numpy as np
@@ -83,9 +83,11 @@ from ..l4b.contact_insertion import (
     run_monte_carlo_yield,
     run_tight_fit_insertion,
 )
-from ..l4b.remote_offload import dispatch_remote_l4b, probe_remote_compute_node
+from ..l4b.remote_offload import dispatch_remote_l4b, probe_remote_compute_node, validate_remote_url
 from ..l4b.roi_sdf import extract_port_roi_sdf
 from .stm import STMManager
+
+_T = TypeVar("_T")
 
 _PART_PALETTE = (
     "#5b86a8",
@@ -123,12 +125,14 @@ class AssemblyWorkspace:
         self._visual_meshes: dict[str, VisualPickingMesh] = {}
         self._last_sweep: SweepResult | None = None
         self._last_dynamics: L4ADynamicsResult | None = None
+        self._last_dynamics_rev: int | None = None
         self._last_l2_solve: dict[str, Any] | None = None
         self._last_l3_static: dict[str, Any] | None = None
         self._last_l3_swept: dict[str, Any] | None = None
         self._last_l4b_insertion: dict[str, Any] | None = None
         self._last_l4b_monte_carlo: dict[str, Any] | None = None
         self._remote_compute_url: str | None = None
+        self._remote_compute_auth_token: str | None = None
         self._remote_offload_enabled: bool = False
         self._angle_refs_rad: dict[str, float] = {}
         self._mesh_revision = 0
@@ -138,12 +142,39 @@ class AssemblyWorkspace:
     def document(self) -> AssemblyDocument:
         return self.stm.document
 
+    def _invalidate_verification_caches(self) -> None:
+        """Invalidate all cached L2/L3/L4 verification artifacts whenever the document changes."""
+        self._last_sweep = None
+        self._last_dynamics = None
+        self._last_dynamics_rev = None
+        self._last_l2_solve = None
+        self._last_l3_static = None
+        self._last_l3_swept = None
+        self._last_l4b_insertion = None
+        self._last_l4b_monte_carlo = None
+
+    def _execute_atomic(self, label: str, fn: Callable[[AssemblyDocument], _T]) -> _T:
+        """Execute an STM transaction atomically with joint rollback of runtime OCCT/mesh caches."""
+        prev_base = dict(self._base_shapes)
+        prev_eval = dict(self._evaluated_shapes)
+        prev_meshes = dict(self._visual_meshes)
+        try:
+            result = self.stm.execute_atomic(label, fn)
+        except Exception:
+            self._base_shapes = prev_base
+            self._evaluated_shapes = prev_eval
+            self._visual_meshes = prev_meshes
+            raise
+        self._invalidate_verification_caches()
+        return result
+
     # ------------------------------------------------------------------
     # Crash Recovery & Full Rebuild
     # ------------------------------------------------------------------
     def recover_from_checkpoint(self) -> bool:
         recovered = self.stm.restore_from_checkpoint()
         if recovered:
+            self._invalidate_verification_caches()
             self._rebuild_all_geometry(self.document)
             self._publish_streams(meshes_dirty=True)
         return recovered
@@ -253,7 +284,7 @@ class AssemblyWorkspace:
 
             self._rebuild_all_geometry(doc, force_extract_ports=True)
 
-        self.stm.execute_atomic("Load Demo Assembly", _tx)
+        self._execute_atomic("Load Demo Assembly", _tx)
         self._last_sweep = None
         self._last_dynamics = None
         self._angle_refs_rad.clear()
@@ -554,7 +585,7 @@ class AssemblyWorkspace:
                 flange_thickness_mm=0.0,
             )
 
-        self.stm.execute_atomic("Load M2 Dual-Rail Ballscrew Gantry Demo", _tx)
+        self._execute_atomic("Load M2 Dual-Rail Ballscrew Gantry Demo", _tx)
         self._last_sweep = None
         self._last_dynamics = None
         self._angle_refs_rad.clear()
@@ -605,7 +636,7 @@ class AssemblyWorkspace:
             self._evaluate_definition(doc, defn, force_extract_ports=True)
             return def_id, inst_id
 
-        self.stm.execute_atomic(f"Import STEP {part_name}", _tx)
+        self._execute_atomic(f"Import STEP {part_name}", _tx)
         self._publish_streams(meshes_dirty=True)
         return {
             "definition_id": def_id,
@@ -620,16 +651,36 @@ class AssemblyWorkspace:
         force: bool = False,
     ) -> dict[str, Any]:
         """Check external STEP source SHA256/mtime, reload modified STEP(s), replay Modifier Stack, and report TNP health."""
+        if definition_id is not None and definition_id not in self.document.definitions:
+            raise ValueError(f"Unknown definition_id: {definition_id!r}")
+
+        # Pre-check outside STM so a no-op hot-reload check NEVER bumps revision or invalidates caches!
+        cur_targets = (
+            [self.document.definitions[definition_id]]
+            if definition_id is not None
+            else list(self.document.definitions.values())
+        )
+        changed_ids: list[str] = []
+        for defn in cur_targets:
+            if defn.source.kind != "step_file" or not defn.source.path:
+                continue
+            path = Path(defn.source.path)
+            if not path.exists():
+                changed_ids.append(defn.definition_id)
+                continue
+            new_sha = hashlib.sha256(path.read_bytes()).hexdigest()
+            if force or new_sha != defn.source.sha256:
+                changed_ids.append(defn.definition_id)
+
+        if not changed_ids:
+            return {"reloaded": [], "snapshot": self.get_state_snapshot()}
+
         reloaded: list[dict[str, Any]] = []
 
         def _tx(doc: AssemblyDocument) -> None:
-            targets = (
-                [doc.definitions[definition_id]]
-                if definition_id is not None
-                else list(doc.definitions.values())
-            )
-            for defn in targets:
-                if defn.source.kind != "step_file" or not defn.source.path:
+            for def_id in changed_ids:
+                defn = doc.definitions[def_id]
+                if not defn.source.path:
                     continue
                 path = Path(defn.source.path)
                 if not path.exists():
@@ -637,9 +688,6 @@ class AssemblyWorkspace:
                     reloaded.append(
                         {"definition_id": defn.definition_id, "status": "missing", "warnings": defn.hot_reload_warnings}
                     )
-                    continue
-                new_sha = hashlib.sha256(path.read_bytes()).hexdigest()
-                if not force and new_sha == defn.source.sha256:
                     continue
 
                 new_base, sha256, mtime_ns = self.kernel.import_step(path)
@@ -650,12 +698,13 @@ class AssemblyWorkspace:
 
                 # Rebind existing Port UUIDs onto the new base STEP using geometric invariants before replaying modifiers
                 base_feats = self.kernel.extract_features(new_base, part_name=defn.name)
+                reload_entries: list[dict[str, Any]] = []
                 if defn.ports:
                     records, rebound_ports = self.kernel.rebind_ports_after_reload(
                         new_base, defn.ports, base_feats.face_metadata
                     )
                     defn.ports = rebound_ports
-                    defn.inheritance_log = [r.to_dict() for r in records]
+                    reload_entries = [r.to_dict() for r in records]
                     for r in records:
                         if r.status == "broken":
                             defn.hot_reload_warnings.append(
@@ -664,8 +713,45 @@ class AssemblyWorkspace:
                 else:
                     defn.ports = self.classifier.refine_ports(base_feats, part_name=defn.name)
 
-                # Replay non-destructive Modifier Stack on top of updated STEP!
-                self._evaluate_definition(doc, defn, force_extract_ports=False, keep_base_cache=True)
+                # Replay non-destructive Modifier Stack on top of updated STEP, preserving reload inheritance logs!
+                self._evaluate_definition(
+                    doc,
+                    defn,
+                    force_extract_ports=False,
+                    keep_base_cache=True,
+                    prior_inheritance_log=reload_entries,
+                    skip_rebind=True,
+                    strict_modifiers=False,
+                    precomputed_base_features=base_feats,
+                )
+                # Refresh auto-generated fastener poses for any HolePatternOp anchored on shifted geometry!
+                for mod in defn.modifiers:
+                    if isinstance(mod, HolePatternOp) and mod.enabled and mod.auto_fasteners:
+                        if mod.target_port_uuid:
+                            tport = defn.get_port(mod.target_port_uuid)
+                            if tport is not None:
+                                mod.origin_mm = tport.origin_mm
+                                mod.x_axis = tport.x_axis
+                                mod.z_axis = tport.z_axis
+                        host_insts = [
+                            ins
+                            for ins in doc.instances.values()
+                            if ins.definition_id == defn.definition_id and ins.owner_modifier_id is None
+                        ]
+                        for h_inst in host_insts:
+                            has_existing = any(
+                                f.owner_modifier_id == mod.op_id
+                                and (f.owner_instance_id is None or f.owner_instance_id == h_inst.instance_id)
+                                for f in doc.instances.values()
+                            )
+                            if has_existing:
+                                self._sync_auto_fasteners_for_op(
+                                    doc,
+                                    h_inst,
+                                    defn,
+                                    mod,
+                                    flange_thickness_mm=mod.flange_thickness_mm,
+                                )
                 self._validate_mates_health(doc)
                 reloaded.append(
                     {
@@ -681,10 +767,7 @@ class AssemblyWorkspace:
                     }
                 )
 
-        if definition_id is not None and definition_id not in self.document.definitions:
-            raise ValueError(f"Unknown definition_id: {definition_id!r}")
-
-        self.stm.execute_atomic("Hot-Reload External STEP", _tx)
+        self._execute_atomic("Hot-Reload External STEP", _tx)
         if reloaded:
             self._publish_streams(meshes_dirty=True)
         return {"reloaded": reloaded, "snapshot": self.get_state_snapshot()}
@@ -709,7 +792,7 @@ class AssemblyWorkspace:
             cd = tuple(float(v) for v in c_diag) if c_diag is not None else None
             port.stiffness = StiffnessMatrix6x6.from_diagonal(kd, cd)  # type: ignore[arg-type]
 
-        self.stm.execute_atomic(f"Update K_6x6 Stiffness ({port_uuid})", _tx)
+        self._execute_atomic(f"Update K_6x6 Stiffness ({port_uuid})", _tx)
         return self.get_state_snapshot()
 
     def create_port_from_face(
@@ -760,7 +843,7 @@ class AssemblyWorkspace:
             defn.ports.append(port)
             created_uuid = port.port_uuid
 
-        self.stm.execute_atomic(f"Create Port on Face #{face_id}", _tx)
+        self._execute_atomic(f"Create Port on Face #{face_id}", _tx)
         return {"port_uuid": created_uuid, "snapshot": self.get_state_snapshot()}
 
     # ------------------------------------------------------------------
@@ -774,7 +857,7 @@ class AssemblyWorkspace:
                 raise ValueError(f"Unknown instance_id: {instance_id!r}")
             inst.transform = transform
 
-        self.stm.execute_atomic(f"Move {instance_id}", _tx)
+        self._execute_atomic(f"Move {instance_id}", _tx)
         self._publish_streams(meshes_dirty=False)
         return self.get_state_snapshot()
 
@@ -872,7 +955,7 @@ class AssemblyWorkspace:
                 doc.mates[mate.mate_id] = mate
                 created_mate_id = mate.mate_id
 
-        self.stm.execute_atomic(f"Snap Mate {child_instance_id} -> {parent_instance_id}", _tx)
+        self._execute_atomic(f"Snap Mate {child_instance_id} -> {parent_instance_id}", _tx)
         self._publish_streams(meshes_dirty=False)
         return {"mate_id": created_mate_id, "snapshot": self.get_state_snapshot()}
 
@@ -910,7 +993,7 @@ class AssemblyWorkspace:
                 axial_offset_mm=mate.axial_offset_mm,
             )
 
-        self.stm.execute_atomic(f"Adjust Mate {mate_id}", _tx)
+        self._execute_atomic(f"Adjust Mate {mate_id}", _tx)
         self._publish_streams(meshes_dirty=False)
         return self.get_state_snapshot()
 
@@ -936,14 +1019,21 @@ class AssemblyWorkspace:
             # Populate resilient fingerprint/midpoints before applying so hot-reload replay works
             self._capture_resilient_anchors(defn, op)
             defn.modifiers.append(op)
-            self._evaluate_definition(doc, defn, force_extract_ports=False, keep_base_cache=True)
+            # Strict mode on explicit user add_modifier: invalid ops MUST raise & roll back STM cleanly!
+            self._evaluate_definition(
+                doc,
+                defn,
+                force_extract_ports=False,
+                keep_base_cache=True,
+                strict_modifiers=True,
+            )
             if isinstance(op, HolePatternOp) and op.auto_fasteners:
                 inst = self._find_instance_for_definition(doc, definition_id, target_instance_id)
                 if inst is not None:
                     self._sync_auto_fasteners_for_op(doc, inst, defn, op)
             self._validate_mates_health(doc)
 
-        self.stm.execute_atomic(f"{op.op_type} on {definition_id}", _tx)
+        self._execute_atomic(f"{op.op_type} on {definition_id}", _tx)
         self._publish_streams(meshes_dirty=True)
         return {"op_id": op.op_id, "snapshot": self.get_state_snapshot()}
 
@@ -1053,10 +1143,17 @@ class AssemblyWorkspace:
                 auto_fasteners=auto_fasteners,
                 include_washers=include_washers,
                 fastener_length_mm=screw_spec.length_mm,
+                flange_thickness_mm=flange_thickness_mm,
             )
             created_op_id = op.op_id
             tgt_def.modifiers.append(op)
-            self._evaluate_definition(doc, tgt_def, force_extract_ports=False, keep_base_cache=True)
+            self._evaluate_definition(
+                doc,
+                tgt_def,
+                force_extract_ports=False,
+                keep_base_cache=True,
+                strict_modifiers=True,
+            )
 
             if auto_fasteners:
                 fastener_ids = self._sync_auto_fasteners_for_op(
@@ -1068,7 +1165,7 @@ class AssemblyWorkspace:
                 )
             self._validate_mates_health(doc)
 
-        self.stm.execute_atomic(
+        self._execute_atomic(
             f"Project Holes & Fasteners ({source_instance_id} -> {target_instance_id})", _tx
         )
         self._publish_streams(meshes_dirty=True)
@@ -1149,7 +1246,7 @@ class AssemblyWorkspace:
             self._base_shapes[def_id] = shape
             self._evaluate_definition(doc, defn, force_extract_ports=True, keep_base_cache=True)
 
-        self.stm.execute_atomic(f"StockBridgeOp ({op.stock_kind})", _tx)
+        self._execute_atomic(f"StockBridgeOp ({op.stock_kind})", _tx)
         self._publish_streams(meshes_dirty=True)
         return {
             "definition_id": def_id,
@@ -1173,7 +1270,7 @@ class AssemblyWorkspace:
                     inst.visible = enabled
             self._validate_mates_health(doc)
 
-        self.stm.execute_atomic(f"{'Enable' if enabled else 'Suppress'} Modifier {op_id}", _tx)
+        self._execute_atomic(f"{'Enable' if enabled else 'Suppress'} Modifier {op_id}", _tx)
         self._publish_streams(meshes_dirty=True)
         return self.get_state_snapshot()
 
@@ -1192,7 +1289,7 @@ class AssemblyWorkspace:
             self._evaluate_definition(doc, defn, force_extract_ports=False, keep_base_cache=True)
             self._validate_mates_health(doc)
 
-        self.stm.execute_atomic(f"Remove Modifier {op_id}", _tx)
+        self._execute_atomic(f"Remove Modifier {op_id}", _tx)
         self._publish_streams(meshes_dirty=True)
         return self.get_state_snapshot()
 
@@ -1206,7 +1303,7 @@ class AssemblyWorkspace:
                 raise ValueError(f"Unknown instance_id: {instance_id!r}")
             inst.visible = bool(visible)
 
-        self.stm.execute_atomic(f"{'Show' if visible else 'Hide'} {instance_id}", _tx)
+        self._execute_atomic(f"{'Show' if visible else 'Hide'} {instance_id}", _tx)
         self._publish_streams(meshes_dirty=False)
         return self.get_state_snapshot()
 
@@ -1216,7 +1313,7 @@ class AssemblyWorkspace:
         def _tx(doc: AssemblyDocument) -> None:
             doc.kinematic_joints[joint.joint_id] = joint
 
-        self.stm.execute_atomic(f"Add Joint {joint.joint_type} ({joint.joint_id})", _tx)
+        self._execute_atomic(f"Add Joint {joint.joint_type} ({joint.joint_id})", _tx)
         self._last_sweep = None
         return {"joint_id": joint.joint_id, "snapshot": self.get_state_snapshot()}
 
@@ -1226,7 +1323,7 @@ class AssemblyWorkspace:
         def _tx(doc: AssemblyDocument) -> None:
             doc.couplings[cpl.coupling_id] = cpl
 
-        self.stm.execute_atomic(f"Add Coupling {cpl.coupling_type} ({cpl.coupling_id})", _tx)
+        self._execute_atomic(f"Add Coupling {cpl.coupling_type} ({cpl.coupling_id})", _tx)
         self._last_sweep = None
         return {"coupling_id": cpl.coupling_id, "snapshot": self.get_state_snapshot()}
 
@@ -1242,7 +1339,7 @@ class AssemblyWorkspace:
         def _tx(doc: AssemblyDocument) -> None:
             doc.interference_whitelist.append(entry)
 
-        self.stm.execute_atomic(f"Add L3 Whitelist ({entry.kind})", _tx)
+        self._execute_atomic(f"Add L3 Whitelist ({entry.kind})", _tx)
         return {"entry_id": entry.entry_id, "snapshot": self.get_state_snapshot()}
 
     def solve_kinematics(
@@ -1270,7 +1367,7 @@ class AssemblyWorkspace:
                     if iid in wdoc.instances:
                         wdoc.instances[iid].transform = tf
 
-            self.stm.execute_atomic("Solve L2 Kinematics", _tx)
+            self._execute_atomic("Solve L2 Kinematics", _tx)
         else:
             # High-frequency live scrubbing path: update live poses & stream ~5KB ASMK packet without polluting undo stack!
             for iid, tf in res.poses.items():
@@ -1278,7 +1375,9 @@ class AssemblyWorkspace:
                     doc.instances[iid].transform = tf
 
         self._publish_streams(meshes_dirty=False)
-        self._last_l2_solve = res.to_dict()
+        solve_dict = res.to_dict()
+        solve_dict["verified_at_revision"] = self.document.revision
+        self._last_l2_solve = solve_dict
         return {
             "solve": self._last_l2_solve,
             "shm": self.shm.metadata(),
@@ -1329,7 +1428,7 @@ class AssemblyWorkspace:
         return {"sweep": sweep.to_dict()}
 
     def apply_sweep_frame(self, step_index: int) -> dict[str, Any]:
-        """Jump viewport to a cached sweep frame via <5KB ASMK pose stream."""
+        """Jump viewport to a cached rigid L2 sweep frame via <5KB ASMK pose stream."""
         if self._last_sweep is None:
             self._last_sweep = sweep_mechanism(self.document)
         frames = self._last_sweep.frames
@@ -1355,7 +1454,9 @@ class AssemblyWorkspace:
             self._visual_meshes,
             clearance_eps_mm=clearance_eps_mm,
         )
-        self._last_l3_static = report.to_dict()
+        rep_dict = report.to_dict()
+        rep_dict["verified_at_revision"] = self.document.revision
+        self._last_l3_static = rep_dict
         return {"static_report": self._last_l3_static}
 
     def verify_l3_swept(
@@ -1378,7 +1479,9 @@ class AssemblyWorkspace:
             sweep,
             clearance_eps_mm=clearance_eps_mm,
         )
-        self._last_l3_swept = report.to_dict()
+        rep_dict = report.to_dict()
+        rep_dict["verified_at_revision"] = self.document.revision
+        self._last_l3_swept = rep_dict
         return {
             "sweep": sweep.to_dict(),
             "swept_report": self._last_l3_swept,
@@ -1419,29 +1522,26 @@ class AssemblyWorkspace:
             config=cfg,
         )
         self._last_dynamics = result
-        # Synchronize viewport to initial frame (zero mesh re-upload!)
+        self._last_dynamics_rev = self.document.revision
+        # Stream initial deflected preview frame over SHM without mutating STM document poses!
         if result.frames:
-            for iid, tf in result.frames[0].poses.items():
-                if iid in self.document.instances:
-                    self.document.instances[iid].transform = tf
-            self._publish_streams(meshes_dirty=False)
+            self._publish_streams(meshes_dirty=False, pose_overrides=result.frames[0].poses)
+        dyn_dict = result.to_dict()
+        dyn_dict["verified_at_revision"] = self._last_dynamics_rev
         return {
-            "dynamics": result.to_dict(),
+            "dynamics": dyn_dict,
             "motor_presets": self.list_motor_presets(),
             "shm": self.shm.metadata(),
         }
 
     def apply_dynamics_frame(self, frame_index: int) -> dict[str, Any]:
-        """Scrub timeline to a cached L4-A dynamics frame via <5KB ASMK pose stream."""
+        """Scrub timeline to a cached L4-A dynamics frame via <5KB ASMK pose stream (zero STM mutation!)."""
         if self._last_dynamics is None:
             raise ValueError("No L4-A simulation has been run yet")
         frames = self._last_dynamics.frames
         idx = max(0, min(len(frames) - 1, int(frame_index)))
         frame = frames[idx]
-        for iid, tf in frame.poses.items():
-            if iid in self.document.instances:
-                self.document.instances[iid].transform = tf
-        self._publish_streams(meshes_dirty=False)
+        self._publish_streams(meshes_dirty=False, pose_overrides=frame.poses)
         return {
             "frame": frame.summary_dict(),
             "shm": self.shm.metadata(),
@@ -1453,7 +1553,9 @@ class AssemblyWorkspace:
     def get_compute_capabilities(self) -> dict[str, Any]:
         dev, label = resolve_compute_device(True)
         remote_status = (
-            probe_remote_compute_node(self._remote_compute_url)
+            probe_remote_compute_node(
+                self._remote_compute_url, auth_token=self._remote_compute_auth_token
+            )
             if self._remote_compute_url
             else None
         )
@@ -1470,8 +1572,12 @@ class AssemblyWorkspace:
         *,
         remote_url: str | None = None,
         enabled: bool = False,
+        auth_token: str | None = None,
     ) -> dict[str, Any]:
-        self._remote_compute_url = remote_url.strip() if remote_url and remote_url.strip() else None
+        cleaned = validate_remote_url(remote_url) if (remote_url and remote_url.strip()) else None
+        self._remote_compute_url = cleaned
+        if auth_token is not None:
+            self._remote_compute_auth_token = auth_token.strip() or None
         self._remote_offload_enabled = bool(enabled and self._remote_compute_url)
         return self.get_compute_capabilities()
 
@@ -1518,15 +1624,17 @@ class AssemblyWorkspace:
                     self._remote_compute_url,
                     "/compute/l4b/insert",
                     {"config": cfg.to_dict()},
+                    auth_token=self._remote_compute_auth_token,
                 )
             except Exception as exc:
                 fallback_note = f"LAN offload fallback to local ({exc})"
-                res = run_tight_fit_insertion(cfg)
+                res = run_tight_fit_insertion(cfg, roi_sdf=roi)
         else:
-            res = run_tight_fit_insertion(cfg)
+            res = run_tight_fit_insertion(cfg, roi_sdf=roi)
 
         res["roi"] = roi.to_summary_dict()
         res["l4a_deflection_injected"] = injected_l4a
+        res["verified_at_revision"] = self.document.revision
         if fallback_note:
             res["fallback_note"] = fallback_note
         self._last_l4b_insertion = res
@@ -1571,6 +1679,7 @@ class AssemblyWorkspace:
                         "sigma_mu": sigma_mu,
                         "seed": seed,
                     },
+                    auth_token=self._remote_compute_auth_token,
                 )
             except Exception as exc:
                 fallback_note = f"LAN offload fallback to local ({exc})"
@@ -1598,6 +1707,7 @@ class AssemblyWorkspace:
 
         if fallback_note:
             res["fallback_note"] = fallback_note
+        res["verified_at_revision"] = self.document.revision
         self._last_l4b_monte_carlo = res
         return {"monte_carlo": res}
 
@@ -1608,12 +1718,16 @@ class AssemblyWorkspace:
         return export_assembly_to_usd(self.document, self._visual_meshes, output_path)
 
     def export_verification_report(self, output_path: str | Path) -> dict[str, Any]:
+        l4a_dict = None
+        if self._last_dynamics is not None:
+            l4a_dict = self._last_dynamics.to_dict()
+            l4a_dict["verified_at_revision"] = self._last_dynamics_rev
         bill = build_verification_bill(
             self.document,
             l2_solve=self._last_l2_solve,
             l3_static=self._last_l3_static,
             l3_swept=self._last_l3_swept,
-            l4a_dynamics=self._last_dynamics.to_dict() if self._last_dynamics else None,
+            l4a_dynamics=l4a_dict,
             l4b_insertion=self._last_l4b_insertion,
             l4b_monte_carlo=self._last_l4b_monte_carlo,
         )
@@ -1626,12 +1740,14 @@ class AssemblyWorkspace:
     # ------------------------------------------------------------------
     def undo(self) -> dict[str, Any]:
         self.stm.undo()
+        self._invalidate_verification_caches()
         self._rebuild_all_geometry(self.document)
         self._publish_streams(meshes_dirty=True)
         return self.get_state_snapshot()
 
     def redo(self) -> dict[str, Any]:
         self.stm.redo()
+        self._invalidate_verification_caches()
         self._rebuild_all_geometry(self.document)
         self._publish_streams(meshes_dirty=True)
         return self.get_state_snapshot()
@@ -1678,6 +1794,7 @@ class AssemblyWorkspace:
         recs = self.classifier.recommend_mates(doc, limit=10)
         return {
             "kernel_backend": self.kernel.backend_name,
+            "native_capabilities": self.kernel.native_capabilities(),
             "document": doc.to_dict(),
             "history": self.stm.history_info(),
             "recommendations": [r.to_dict() for r in recs],
@@ -1746,23 +1863,32 @@ class AssemblyWorkspace:
         *,
         force_extract_ports: bool,
         keep_base_cache: bool = False,
+        prior_inheritance_log: list[dict[str, Any]] | None = None,
+        skip_rebind: bool = False,
+        strict_modifiers: bool = False,
+        precomputed_base_features: Any | None = None,
     ) -> None:
         if not keep_base_cache or defn.definition_id not in self._base_shapes:
             self._base_shapes[defn.definition_id] = self._load_base_shape(defn)
         current_shape = self._base_shapes[defn.definition_id]
 
-        base_features = self.kernel.extract_features(current_shape, part_name=defn.name)
+        base_features = (
+            precomputed_base_features
+            if precomputed_base_features is not None
+            else self.kernel.extract_features(current_shape, part_name=defn.name)
+        )
         if force_extract_ports or not defn.ports:
             defn.ports = self.classifier.refine_ports(base_features, part_name=defn.name)
-        else:
+        elif not skip_rebind:
             # Ensure anchor face IDs match base shape before replaying modifiers
             _, defn.ports = self.kernel.rebind_ports_after_reload(
                 current_shape, defn.ports, base_features.face_metadata
             )
 
+        current_features = base_features
         current_face_meta = base_features.face_metadata
         current_edge_meta = base_features.edge_metadata
-        inheritance_entries: list[dict[str, Any]] = []
+        inheritance_entries: list[dict[str, Any]] = list(prior_inheritance_log or [])
 
         for op in defn.modifiers:
             if isinstance(op, StockBridgeOp):
@@ -1773,12 +1899,15 @@ class AssemblyWorkspace:
                 op.diagnostic = "Suppressed by user"
                 continue
             try:
-                new_shape, records, updated_ports, diag = self.kernel.apply_modifier(
-                    current_shape,
-                    op,
-                    defn.ports,
-                    current_face_meta,
-                    current_edge_meta,
+                new_shape, records, updated_ports, diag, step_feats = (
+                    self.kernel.apply_modifier_with_features(
+                        current_shape,
+                        op,
+                        defn.ports,
+                        current_face_meta,
+                        current_edge_meta,
+                        part_name=defn.name,
+                    )
                 )
                 current_shape = new_shape
                 defn.ports = updated_ports
@@ -1792,15 +1921,17 @@ class AssemblyWorkspace:
                         defn.hot_reload_warnings.append(
                             f"Modifier {op.op_id} broke Port {r.port_uuid}: {r.message}"
                         )
-                step_feats = self.kernel.extract_features(current_shape, part_name=defn.name)
+                current_features = step_feats
                 current_face_meta = step_feats.face_metadata
                 current_edge_meta = step_feats.edge_metadata
             except Exception as exc:
+                if strict_modifiers:
+                    raise
                 op.status = ModifierStatus.FAILED
                 op.diagnostic = f"Replay failed: {exc}"
                 defn.hot_reload_warnings.append(f"Modifier {op.label or op.op_id} failed: {exc}")
 
-        final_feats = self.kernel.extract_features(current_shape, part_name=defn.name)
+        final_feats = current_features
         mesh = self.kernel.tessellate_with_topology_ids(current_shape)
 
         self._evaluated_shapes[defn.definition_id] = current_shape
@@ -1894,8 +2025,13 @@ class AssemblyWorkspace:
         flange_thickness_mm: float = 10.0,
     ) -> list[str]:
         """Auto-instantiate hardware-instanced ISO screws & washers matching a HolePatternOp."""
-        # Clean previous auto-fasteners owned by this op
-        for stale_id in [iid for iid, ins in doc.instances.items() if ins.owner_modifier_id == op.op_id]:
+        # Clean previous auto-fasteners owned by this op on this target instance
+        for stale_id in [
+            iid
+            for iid, ins in doc.instances.items()
+            if ins.owner_modifier_id == op.op_id
+            and (ins.owner_instance_id is None or ins.owner_instance_id == target_inst.instance_id)
+        ]:
             del doc.instances[stale_id]
 
         if not op.thread_spec:
@@ -1924,6 +2060,18 @@ class AssemblyWorkspace:
         rot_local = np.column_stack([x_ax, y_ax, z_ax])
         q_local = mat3_to_quat_xyzw(rot_local)
 
+        # Disambiguate fastener instance IDs when multiple PartInstances share the same PartDefinition!
+        same_def_count = sum(
+            1
+            for ins in doc.instances.values()
+            if ins.definition_id == target_inst.definition_id and ins.owner_modifier_id is None
+        )
+        host_tag = (
+            f"-{hashlib.sha1(target_inst.instance_id.encode('utf-8')).hexdigest()[:4]}"
+            if same_def_count > 1
+            else ""
+        )
+
         # Seat bolts on top of clamped flange (offset +flange_thickness along target outward normal z_ax)
         created_ids: list[str] = []
         for idx, (hx, hy) in enumerate(op.positions_2d_mm):
@@ -1936,7 +2084,7 @@ class AssemblyWorkspace:
                     quaternion_xyzw=q_local,
                 )
                 w_world_tf = compose_transform(target_inst.transform, w_local_tf)
-                w_id = f"inst-fast-{op.op_id[-6:]}-w{idx + 1}"
+                w_id = f"inst-fast-{op.op_id[-6:]}{host_tag}-w{idx + 1}"
                 doc.instances[w_id] = PartInstance(
                     instance_id=w_id,
                     definition_id=washer_def_id,
@@ -1945,6 +2093,7 @@ class AssemblyWorkspace:
                     fixed=True,
                     instancing_group_id=washer_def_id,
                     owner_modifier_id=op.op_id,
+                    owner_instance_id=target_inst.instance_id,
                 )
                 created_ids.append(w_id)
 
@@ -1954,7 +2103,7 @@ class AssemblyWorkspace:
                 quaternion_xyzw=q_local,
             )
             s_world_tf = compose_transform(target_inst.transform, s_local_tf)
-            s_id = f"inst-fast-{op.op_id[-6:]}-s{idx + 1}"
+            s_id = f"inst-fast-{op.op_id[-6:]}{host_tag}-s{idx + 1}"
             doc.instances[s_id] = PartInstance(
                 instance_id=s_id,
                 definition_id=screw_def_id,
@@ -1963,6 +2112,7 @@ class AssemblyWorkspace:
                 fixed=True,
                 instancing_group_id=screw_def_id,
                 owner_modifier_id=op.op_id,
+                owner_instance_id=target_inst.instance_id,
             )
             created_ids.append(s_id)
 
@@ -1989,12 +2139,21 @@ class AssemblyWorkspace:
             mate.health = "valid"
             mate.health_note = ""
 
-    def _publish_streams(self, *, meshes_dirty: bool) -> None:
+    def _publish_streams(
+        self,
+        *,
+        meshes_dirty: bool,
+        pose_overrides: dict[str, Transform3D] | None = None,
+    ) -> None:
         if meshes_dirty:
             self._mesh_revision += 1
             self.shm.publish_meshes(self._visual_meshes, revision=self._mesh_revision)
         self._pose_revision += 1
-        self.shm.publish_poses(self.document.instances, revision=self._pose_revision)
+        self.shm.publish_poses(
+            self.document.instances,
+            revision=self._pose_revision,
+            pose_overrides=pose_overrides,
+        )
 
     def close(self) -> None:
         self.shm.close()

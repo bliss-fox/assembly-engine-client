@@ -213,6 +213,7 @@ class PartInstance:
     visible: bool = True
     instancing_group_id: str | None = None  # non-null enables GPU InstancedMesh batching
     owner_modifier_id: str | None = None  # set for auto-generated fasteners linked to HolePatternOp
+    owner_instance_id: str | None = None  # exact host PartInstance owning this auto-fastener
     subassembly_id: str | None = None
     flexible_subassembly: bool = False
 
@@ -226,6 +227,7 @@ class PartInstance:
             "visible": self.visible,
             "instancing_group_id": self.instancing_group_id,
             "owner_modifier_id": self.owner_modifier_id,
+            "owner_instance_id": self.owner_instance_id,
             "subassembly_id": self.subassembly_id,
             "flexible_subassembly": self.flexible_subassembly,
         }
@@ -241,6 +243,7 @@ class PartInstance:
             visible=bool(data.get("visible", True)),
             instancing_group_id=data.get("instancing_group_id"),
             owner_modifier_id=data.get("owner_modifier_id"),
+            owner_instance_id=data.get("owner_instance_id"),
             subassembly_id=data.get("subassembly_id"),
             flexible_subassembly=bool(data.get("flexible_subassembly", False)),
         )

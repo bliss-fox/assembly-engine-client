@@ -71,6 +71,13 @@ export function decodeMeshBundle(buffer: ArrayBuffer): DecodedMeshBundle {
   const revision = view.getUint32(12, true);
   const meshCount = view.getUint32(16, true);
   const totalBytes = view.getUint32(20, true);
+  const commitSeq = view.getUint32(28, true);
+  if ((commitSeq & 1) !== 0) {
+    throw new Error(`Torn ASMK mesh packet detected (odd commitSeq=${commitSeq})`);
+  }
+  if (totalBytes < HEADER_BYTES || totalBytes > buffer.byteLength) {
+    throw new Error(`Truncated ASMK mesh packet: totalBytes=${totalBytes}, byteLength=${buffer.byteLength}`);
+  }
 
   let offset = HEADER_BYTES;
   const meshes = new Map<string, DecodedPickingMesh>();
@@ -138,6 +145,13 @@ export function decodePoseStream(buffer: ArrayBuffer): DecodedPoseStream {
   const count = view.getUint32(16, true);
   const totalBytes = view.getUint32(20, true);
   const timestampMs = view.getUint32(24, true);
+  const commitSeq = view.getUint32(28, true);
+  if ((commitSeq & 1) !== 0) {
+    throw new Error(`Torn ASMK pose packet detected (odd commitSeq=${commitSeq})`);
+  }
+  if (totalBytes < HEADER_BYTES || totalBytes > buffer.byteLength) {
+    throw new Error(`Truncated ASMK pose packet: totalBytes=${totalBytes}, byteLength=${buffer.byteLength}`);
+  }
 
   let offset = HEADER_BYTES;
   const poses = new Map<string, DecodedInstancePose>();

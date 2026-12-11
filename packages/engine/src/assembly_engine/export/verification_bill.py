@@ -3,11 +3,22 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import time
 from typing import Any
 
 from ..domain.scene_graph import AssemblyDocument
+
+
+def _fresh_only(report: dict[str, Any] | None, current_revision: int) -> tuple[dict[str, Any] | None, bool]:
+    """Return `(report, was_stale)` — rejects stale reports verified against an older document revision!"""
+    if report is None:
+        return None, False
+    ver_rev = report.get("verified_at_revision")
+    if ver_rev is not None and int(ver_rev) != int(current_revision):
+        return None, True
+    return report, False
 
 
 def build_verification_bill(
@@ -20,7 +31,26 @@ def build_verification_bill(
     l4b_insertion: dict[str, Any] | None = None,
     l4b_monte_carlo: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Assemble a complete structured L0-L4 engineering verification ledger."""
+    """Assemble a complete structured L0-L4 engineering verification ledger (strictly revision-checked)."""
+    stale_checks: list[str] = []
+    l2_solve, stale = _fresh_only(l2_solve, doc.revision)
+    if stale:
+        stale_checks.append("l2_kinematics")
+    l3_static, stale = _fresh_only(l3_static, doc.revision)
+    if stale:
+        stale_checks.append("l3_static")
+    l3_swept, stale = _fresh_only(l3_swept, doc.revision)
+    if stale:
+        stale_checks.append("l3_swept")
+    l4a_dynamics, stale = _fresh_only(l4a_dynamics, doc.revision)
+    if stale:
+        stale_checks.append("l4a_dynamics")
+    l4b_insertion, stale = _fresh_only(l4b_insertion, doc.revision)
+    if stale:
+        stale_checks.append("l4b_insertion")
+    l4b_monte_carlo, stale = _fresh_only(l4b_monte_carlo, doc.revision)
+    if stale:
+        stale_checks.append("l4b_monte_carlo")
     broken_ports = [
         {"definition_id": d.definition_id, "port_uuid": p.port_uuid, "note": p.health_note}
         for d in doc.definitions.values()
@@ -56,7 +86,7 @@ def build_verification_bill(
     }
 
     evaluated_bools = [v for v in checks.values() if v is not None]
-    overall_passed = all(evaluated_bools) if evaluated_bools else True
+    overall_passed = (all(evaluated_bools) if evaluated_bools else True) and len(stale_checks) == 0
 
     return {
         "schema_version": 1,
@@ -74,6 +104,7 @@ def build_verification_bill(
         "summary": {
             "overall_passed": overall_passed,
             "checks": checks,
+            "stale_checks": stale_checks,
             "broken_ports": broken_ports,
             "failed_modifiers": failed_modifiers,
         },
@@ -109,7 +140,9 @@ def export_verification_bill(
 ) -> dict[str, Any]:
     out = Path(output_path).resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(bill, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp_out = out.with_name(f".{out.stem}.tmp{out.suffix}")
+    tmp_out.write_text(json.dumps(bill, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp_out, out)
     return {
         "output_path": str(out),
         "format": "VerificationBillJSON",

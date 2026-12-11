@@ -4,12 +4,14 @@ STRICT REDLINE (Architecture Spec Section 3.2):
 - NEVER invents, interpolates, or modifies numeric dimensions (diameters, pitches, coordinates).
 - Consumes ONLY 100% deterministic OCCT-extracted features and produces engineering semantic labels,
   confidence scores, and compatible Port pairing recommendations.
+- Built-in baseline uses deterministic mechanical topology heuristics (`rule_heuristic`) with an
+  optional pluggable external semantic model callback (`semantic_hook`) for future ML classifiers.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 from ..domain.ports import PortDatum, interfaces_compatible
 from ..domain.scene_graph import AssemblyDocument
@@ -41,7 +43,13 @@ class SnapRecommendation:
 
 
 class PortClassifier:
-    """Deterministic + pluggable semantic classifier operating strictly over OCCT feature tables."""
+    """Deterministic rule-heuristic baseline + pluggable ML semantic hook over OCCT feature tables."""
+
+    def __init__(
+        self,
+        semantic_hook: Callable[[ExtractedFeatures, list[PortDatum], str], list[PortDatum]] | None = None,
+    ) -> None:
+        self._semantic_hook = semantic_hook
 
     def refine_ports(
         self,
@@ -61,28 +69,30 @@ class PortClassifier:
             p = PortDatum.from_dict(port.to_dict())
             if p.interface_type == "bolted-plane" and has_pilot and has_shaft:
                 p.name = f"{part_name} Motor Mounting Flange ({p.pattern['count']}x {p.pattern['thread']})"  # type: ignore[index]
-                p.semantic_source = "ai_classified"
+                p.semantic_source = "rule_heuristic"
                 p.confidence = 0.96
             elif p.interface_type == "pilot-register" and has_bolted:
                 diam = p.size.get("diameter")
                 p.name = f"{part_name} Spigot Pilot Ø{diam}mm"
-                p.semantic_source = "ai_classified"
+                p.semantic_source = "rule_heuristic"
                 p.confidence = 0.95
             elif p.interface_type == "shaft-axis" and has_pilot:
                 diam = p.size.get("diameter")
                 p.name = f"{part_name} Output Drive Shaft Ø{diam}mm"
-                p.semantic_source = "ai_classified"
+                p.semantic_source = "rule_heuristic"
                 p.confidence = 0.95
             elif p.interface_type == "bearing-bore":
                 diam = p.size.get("diameter")
                 p.name = f"{part_name} Precision Bearing Bore Ø{diam}mm"
-                p.semantic_source = "ai_classified"
+                p.semantic_source = "rule_heuristic"
                 p.confidence = 0.94
             elif p.interface_type == "bolted-plane" and has_bore:
                 p.name = f"{part_name} Pillow-Block Base ({p.pattern['count']}x {p.pattern['thread']})"  # type: ignore[index]
-                p.semantic_source = "ai_classified"
+                p.semantic_source = "rule_heuristic"
                 p.confidence = 0.93
             refined.append(p)
+        if self._semantic_hook is not None:
+            return self._semantic_hook(features, refined, part_name)
         return refined
 
     def recommend_mates(

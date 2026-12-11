@@ -77,6 +77,7 @@ class HolePatternOp(ModifierOp):
     auto_fasteners: bool = False
     include_washers: bool = True
     fastener_length_mm: float | None = None
+    flange_thickness_mm: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -107,6 +108,7 @@ class HolePatternOp(ModifierOp):
             "auto_fasteners": self.auto_fasteners,
             "include_washers": self.include_washers,
             "fastener_length_mm": float(self.fastener_length_mm) if self.fastener_length_mm is not None else None,
+            "flange_thickness_mm": float(self.flange_thickness_mm),
         }
 
 
@@ -297,6 +299,7 @@ def modifier_from_dict(data: dict[str, Any]) -> ModifierOp:
             fastener_length_mm=(
                 float(data["fastener_length_mm"]) if data.get("fastener_length_mm") is not None else None
             ),
+            flange_thickness_mm=float(data.get("flange_thickness_mm", 0.0)),
         )
     if op_type == "CutoutSlotOp":
         off = data.get("offset_2d_mm") or (0.0, 0.0)

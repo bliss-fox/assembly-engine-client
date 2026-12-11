@@ -43,5 +43,13 @@ def test_native_cpp20_asm_kernel_shm_binary_compat() -> None:
         assert p_rev == 11
         assert poses["inst-cpp-1"]["translation_mm"] == [12.5, -4.0, 8.0]
         assert poses["inst-cpp-1"]["fixed"] is True
+
+        # Verify native capability probe & mesh buffer length validation
+        assert isinstance(asm_kernel.has_eigen_support(), bool)
+        bad_mesh = asm_kernel.PickingMeshData()
+        bad_mesh.positions = [0.0, 0.0, 0.0]
+        bad_mesh.normals = []  # mismatch!
+        with pytest.raises(ValueError):
+            writer.publish_meshes({"bad": bad_mesh}, 12)
     finally:
         mm.close()

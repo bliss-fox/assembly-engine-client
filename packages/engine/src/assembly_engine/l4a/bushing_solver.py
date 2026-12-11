@@ -68,6 +68,7 @@ class BushingFrameResult:
     total_friction_n: float
     max_support_load_n: float
     reactions: list[SupportReaction]
+    u_vec_state: tuple[float, float, float, float, float, float] = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -100,15 +101,22 @@ def solve_bushing_equilibrium(
     net_force_world_n: np.ndarray,
     net_moment_about_com_nmm: np.ndarray,
     free_drive_axis_world: np.ndarray | None = None,
+    actuator_application_world_mm: np.ndarray | None = None,
     tip_world_mm: np.ndarray | None = None,
+    prev_u_vec: np.ndarray | None = None,
+    dt_s: float | None = None,
 ) -> BushingFrameResult:
-    """Solve statically indeterminate 6-DOF elastic equilibrium across N `ChLinkBushing` supports.
+    """Solve statically indeterminate 6-DOF viscoelastic equilibrium across N `ChLinkBushing` supports.
 
     Units:
-      - Positions in mm, forces in N, moments in N·mm, K_trans in N/mm, K_rot in N·mm/rad.
+      - Positions in mm, forces in N, moments in N·mm, K_trans in N/mm, K_rot in N·mm/rad,
+        C_trans in N·s/mm, C_rot in N·mm·s/rad.
       - Solved body displacement `u = [dx, dy, dz (mm), rx, ry, rz (rad)]`.
-      - Support `s` experiences local displacement `u_loc = R_s^T * G_s * u` and applies elastic
-        restoring wrench `W_s = -R_s * K_s * u_loc` onto the moving body (so ∑ W_s + W_applied = 0).
+      - When `prev_u_vec` and `dt_s > 0` are provided, compiles full 6x6 damping matrices `C_6x6`
+        via implicit backward-Euler: `(K_sys + C_sys / dt) u_k = W_applied + (C_sys / dt) u_{k-1}`.
+      - When `actuator_application_world_mm` is provided alongside `free_drive_axis_world`,
+        includes the true overturning pitch/yaw moment `(r_nut - r_com) x F_actuator` induced by
+        offset between the ballscrew drive line and the combined payload/structure COM!
     """
     if not supports:
         zero3 = (0.0, 0.0, 0.0)
@@ -123,7 +131,9 @@ def solve_bushing_equilibrium(
         )
 
     k_sys = np.zeros((6, 6), dtype=np.float64)
-    support_maps: list[tuple[BushingSupportInput, np.ndarray, np.ndarray, np.ndarray]] = []
+    c_sys = np.zeros((6, 6), dtype=np.float64)
+    use_damping = prev_u_vec is not None and dt_s is not None and dt_s > 1e-6
+    support_maps: list[tuple[BushingSupportInput, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
 
     for sup in supports:
         r_vec = np.asarray(sup.world_position_mm, dtype=np.float64) - com_world_mm
@@ -139,31 +149,44 @@ def solve_bushing_equilibrium(
         rot_6[3:, 3:] = sup.world_rotation
 
         k_loc = np.asarray(sup.stiffness.k_matrix, dtype=np.float64)
-        # Transform local 6x6 stiffness to world COM coordinates
+        c_loc = np.asarray(sup.stiffness.c_matrix, dtype=np.float64)
         k_world = rot_6 @ k_loc @ rot_6.T
+        c_world = rot_6 @ c_loc @ rot_6.T
         k_sys += g_s.T @ k_world @ g_s
-        support_maps.append((sup, g_s, rot_6, k_loc))
+        if use_damping:
+            c_sys += g_s.T @ c_world @ g_s
+        support_maps.append((sup, g_s, rot_6, k_loc, c_loc))
 
     # Applied external + gravity + inertial wrench at COM: [F_x, F_y, F_z (N), M_x, M_y, M_z (N*mm)]
-    w_applied = np.concatenate([net_force_world_n, net_moment_about_com_nmm])
+    w_applied = np.concatenate([net_force_world_n, net_moment_about_com_nmm]).astype(np.float64)
 
     # If the body has a free kinematic drive axis (e.g., X linear guideway where K_z_local == 0),
-    # the drive actuator (ballscrew) reacts the axial component along free_drive_axis_world while
-    # the bushings react all 5 remaining DOFs (transverse + pitch + roll + yaw)!
+    # the drive actuator (ballscrew nut) applies reaction thrust F_drive = -f_axial * a_u to balance
+    # the axial component AND contributes its real moment arm (r_nut - r_com) x F_drive!
     if free_drive_axis_world is not None:
         a_dir = np.asarray(free_drive_axis_world, dtype=np.float64)
         a_norm = float(np.linalg.norm(a_dir))
         if a_norm > 1e-12:
             a_u = a_dir / a_norm
-            # Remove axial drive force component reacted by the motor/screw and add axial actuator stiffness
-            # only on the single drive coordinate so the 6x6 solve is strictly SPD!
             f_axial = float(np.dot(w_applied[:3], a_u))
-            w_applied[:3] = w_applied[:3] - f_axial * a_u
+            f_drive_vec = -f_axial * a_u
+            w_applied[:3] = w_applied[:3] + f_drive_vec
+            if actuator_application_world_mm is not None:
+                r_act = np.asarray(actuator_application_world_mm, dtype=np.float64) - com_world_mm
+                w_applied[3:] = w_applied[3:] + np.cross(r_act, f_drive_vec)
             k_drive_lock = 1.0e8 * np.outer(a_u, a_u)
             k_sys[:3, :3] += k_drive_lock
 
-    # Solve K_sys * u = w_applied robustly via SVD pseudo-inverse (immune to tiny rank-deficiency)
-    u_vec, *_ = np.linalg.lstsq(k_sys + np.diag([1e-6, 1e-6, 1e-6, 1e-3, 1e-3, 1e-3]), w_applied, rcond=1e-12)
+    # Solve viscoelastic (K_sys + C_sys / dt) * u = w_applied + (C_sys / dt) * u_prev
+    lhs = k_sys.copy()
+    rhs = w_applied.copy()
+    if use_damping and prev_u_vec is not None and dt_s is not None:
+        c_over_dt = c_sys / float(dt_s)
+        lhs += c_over_dt
+        rhs += c_over_dt @ prev_u_vec
+
+    u_vec, *_ = np.linalg.lstsq(lhs + np.diag([1e-6, 1e-6, 1e-6, 1e-3, 1e-3, 1e-3]), rhs, rcond=1e-12)
+    u_dot = (u_vec - prev_u_vec) / float(dt_s) if (use_damping and prev_u_vec is not None and dt_s is not None) else np.zeros(6, dtype=np.float64)
     dp_com = u_vec[:3]
     dtheta = u_vec[3:]
 
@@ -179,11 +202,12 @@ def solve_bushing_equilibrium(
     total_friction = 0.0
     max_load = 0.0
 
-    for sup, g_s, rot_6, k_loc in support_maps:
+    for sup, g_s, rot_6, k_loc, c_loc in support_maps:
         u_world_s = g_s @ u_vec
         u_local_s = rot_6.T @ u_world_s
-        # Elastic restoring wrench exerted BY support ON body in local frame: W_loc = -K_loc * u_loc
-        w_local_s = -(k_loc @ u_local_s)
+        u_dot_local_s = rot_6.T @ (g_s @ u_dot) if use_damping else np.zeros(6, dtype=np.float64)
+        # Viscoelastic restoring wrench exerted BY support ON body in local frame: W_loc = -(K*u + C*u_dot)
+        w_local_s = -(k_loc @ u_local_s + c_loc @ u_dot_local_s)
         w_world_s = rot_6 @ w_local_s
         f_world_n = w_world_s[:3]
         m_world_nm = w_world_s[3:] * 1e-3  # N*mm -> N*m
@@ -225,4 +249,12 @@ def solve_bushing_equilibrium(
         total_friction_n=total_friction,
         max_support_load_n=max_load,
         reactions=reactions,
+        u_vec_state=(
+            float(u_vec[0]),
+            float(u_vec[1]),
+            float(u_vec[2]),
+            float(u_vec[3]),
+            float(u_vec[4]),
+            float(u_vec[5]),
+        ),
     )

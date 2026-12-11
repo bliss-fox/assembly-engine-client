@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <stdexcept>
+#include <utility>
 
 #ifdef ASM_KERNEL_HAS_OCCT
 #include <Bnd_Box.hxx>
@@ -259,13 +260,25 @@ std::pair<uint64_t, std::vector<FaceEvolutionEntry>> BRepKernelNative::cut_cylin
         throw std::runtime_error("Unknown shape handle");
     }
     const TopoDS_Shape& base = it->second;
+    if (origins_mm.empty()) {
+        throw std::invalid_argument("cut_cylindrical_holes requires at least one hole origin");
+    }
+    if (diameter_mm <= 0.0 || depth_mm <= 0.0) {
+        throw std::invalid_argument("cut_cylindrical_holes requires positive diameter_mm and depth_mm");
+    }
+    const double dir_len = std::sqrt(
+        drill_dir[0] * drill_dir[0] + drill_dir[1] * drill_dir[1] + drill_dir[2] * drill_dir[2]
+    );
+    if (dir_len <= 1e-12) {
+        throw std::invalid_argument("cut_cylindrical_holes requires non-zero drill_dir");
+    }
     TopTools_IndexedMapOfShape old_fmap;
     TopExp::MapShapes(base, TopAbs_FACE, old_fmap);
 
     BRep_Builder builder;
     TopoDS_Compound tools;
     builder.MakeCompound(tools);
-    const gp_Dir dir(drill_dir[0], drill_dir[1], drill_dir[2]);
+    const gp_Dir dir(drill_dir[0] / dir_len, drill_dir[1] / dir_len, drill_dir[2] / dir_len);
     for (const auto& o : origins_mm) {
         gp_Ax2 ax(gp_Pnt(o[0], o[1], o[2]), dir);
         builder.Add(tools, BRepPrimAPI_MakeCylinder(ax, 0.5 * diameter_mm, depth_mm).Shape());

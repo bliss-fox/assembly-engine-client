@@ -15,10 +15,27 @@ fn restart_kernel(sup: State<'_, SidecarSupervisor>) -> KernelStatus {
     sup.current_status()
 }
 
+fn validate_managed_shm_tag(tag: &str, allowed_prefix: &str) -> Result<(), String> {
+    if !tag.starts_with(allowed_prefix) || tag.len() > 128 {
+        return Err(format!(
+            "Rejected unmanaged shared memory tag '{}' (expected prefix '{}')",
+            tag, allowed_prefix
+        ));
+    }
+    if !tag
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '\\' | '.'))
+    {
+        return Err("Invalid characters in shared memory tag".to_string());
+    }
+    Ok(())
+}
+
 /// Zero-copy binary IPC transfer of the Windows Shared Memory ASMK mesh bundle directly into WebView2 ArrayBuffer.
 #[tauri::command]
 fn read_shm_meshes(tag: Option<String>, sup: State<'_, SidecarSupervisor>) -> Result<Response, String> {
     let tag_name = tag.unwrap_or_else(|| sup.current_status().mesh_tag);
+    validate_managed_shm_tag(&tag_name, "Local\\AsmEngineMesh")?;
     let bytes = shm::read_named_shm_packet(&tag_name)?;
     Ok(Response::new(bytes))
 }
@@ -27,6 +44,7 @@ fn read_shm_meshes(tag: Option<String>, sup: State<'_, SidecarSupervisor>) -> Re
 #[tauri::command]
 fn read_shm_poses(tag: Option<String>, sup: State<'_, SidecarSupervisor>) -> Result<Response, String> {
     let tag_name = tag.unwrap_or_else(|| sup.current_status().pose_tag);
+    validate_managed_shm_tag(&tag_name, "Local\\AsmEnginePose")?;
     let bytes = shm::read_named_shm_packet(&tag_name)?;
     Ok(Response::new(bytes))
 }

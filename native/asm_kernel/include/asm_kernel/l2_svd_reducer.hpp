@@ -23,6 +23,8 @@ struct SvdReductionOutput {
 };
 
 // Column-Pivoted QR + JacobiSVD rank-revealing virtual constraint reducer (Eigen3 MPL-2.0).
+bool has_eigen_support() noexcept;
+
 SvdReductionOutput reduce_jacobian_eigen(
     const std::vector<double>& jacobian_row_major,
     int32_t rows,

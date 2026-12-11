@@ -6,11 +6,14 @@ and runs natively on C++ OpenCASCADE Technology 7.9.3 (`OCP`) out-of-the-box.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 import hashlib
 import math
+import os
 from pathlib import Path
-from typing import Any
+import threading
+from typing import Any, Iterator
 
 import numpy as np
 
@@ -48,6 +51,7 @@ from OCP.gp import gp_Ax1, gp_Ax2, gp_Ax3, gp_Dir, gp_Pnt, gp_Quaternion, gp_Trs
 from OCP.GProp import GProp_GProps
 from OCP.IFSelect import IFSelect_RetDone
 from OCP.Interface import Interface_Static
+from OCP.Message import Message
 from OCP.STEPControl import STEPControl_AsIs, STEPControl_Reader, STEPControl_Writer
 from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_FORWARD, TopAbs_REVERSED
 from OCP.TopExp import TopExp
@@ -80,6 +84,23 @@ try:
     import asm_kernel as _native_cpp_kernel  # type: ignore[import-not-found]
 except Exception:
     _native_cpp_kernel = None
+
+_OCCT_MESSENGER_LOCK = threading.Lock()
+
+
+@contextmanager
+def _silence_occt_messenger() -> Iterator[None]:
+    """Suppress verbose OCCT C++ stdout transfer statistics so IPC stdout remains clean JSON."""
+    with _OCCT_MESSENGER_LOCK:
+        messenger = Message.DefaultMessenger_s()
+        saved = [messenger.Printers().Value(i) for i in range(1, messenger.Printers().Length() + 1)]
+        for printer in saved:
+            messenger.RemovePrinter(printer)
+        try:
+            yield
+        finally:
+            for printer in saved:
+                messenger.AddPrinter(printer)
 
 
 @dataclass
@@ -479,7 +500,45 @@ class BRepKernel:
     """In-memory OCCT 7.9 B-Rep engine supporting STEP I/O, deterministic features, 5 modifiers, and picking meshes."""
 
     def __init__(self) -> None:
-        self.backend_name = "asm_kernel_cpp" if _native_cpp_kernel is not None else "occt_7_9_ocp"
+        caps = self.native_capabilities()
+        # Only report C++ native OCCT backend when asm_kernel was actually compiled with OCCT support!
+        self.backend_name = "asm_kernel_cpp" if caps["occt"] else "occt_7_9_ocp"
+
+    @staticmethod
+    def native_capabilities() -> dict[str, bool]:
+        if _native_cpp_kernel is None:
+            return {
+                "loaded": False,
+                "shm": False,
+                "occt": False,
+                "eigen": False,
+                "coal": False,
+                "chrono": False,
+            }
+        has_occt = bool(
+            hasattr(_native_cpp_kernel, "BRepKernelNative")
+            and _native_cpp_kernel.BRepKernelNative.has_occt_support()
+        )
+        has_eigen = bool(
+            hasattr(_native_cpp_kernel, "has_eigen_support")
+            and _native_cpp_kernel.has_eigen_support()
+        )
+        has_coal = bool(
+            hasattr(_native_cpp_kernel, "CoalCheckerNative")
+            and _native_cpp_kernel.CoalCheckerNative.has_coal_support()
+        )
+        has_chrono = bool(
+            hasattr(_native_cpp_kernel, "ChronoDynamicsNative")
+            and _native_cpp_kernel.ChronoDynamicsNative.has_chrono_support()
+        )
+        return {
+            "loaded": True,
+            "shm": hasattr(_native_cpp_kernel, "ShmWriter"),
+            "occt": has_occt,
+            "eigen": has_eigen,
+            "coal": has_coal,
+            "chrono": has_chrono,
+        }
 
     # ------------------------------------------------------------------
     # STEP AP214 / AP242 Import & Export
@@ -492,12 +551,13 @@ class BRepKernel:
         sha256 = hashlib.sha256(raw_bytes).hexdigest()
         mtime_ns = path.stat().st_mtime_ns
 
-        reader = STEPControl_Reader()
-        status = reader.ReadFile(str(path))
-        if status != IFSelect_RetDone:
-            raise RuntimeError(f"OCCT STEPControl_Reader failed on {path} (status={status})")
-        reader.TransferRoots()
-        shape = reader.OneShape()
+        with _silence_occt_messenger():
+            reader = STEPControl_Reader()
+            status = reader.ReadFile(str(path))
+            if status != IFSelect_RetDone:
+                raise RuntimeError(f"OCCT STEPControl_Reader failed on {path} (status={status})")
+            reader.TransferRoots()
+            shape = reader.OneShape()
         if shape.IsNull():
             raise RuntimeError(f"Imported STEP file contains null B-Rep shape: {path}")
         return shape, sha256, mtime_ns
@@ -527,11 +587,16 @@ class BRepKernel:
                     builder.Add(compound, moved)
             export_shape = compound
 
-        writer = STEPControl_Writer()
-        writer.Transfer(export_shape, STEPControl_AsIs)
-        status = writer.Write(str(out))
+        tmp_out = out.with_name(f".{out.stem}.tmp{out.suffix}")
+        with _silence_occt_messenger():
+            writer = STEPControl_Writer()
+            writer.Transfer(export_shape, STEPControl_AsIs)
+            status = writer.Write(str(tmp_out))
         if status != IFSelect_RetDone:
+            if tmp_out.exists():
+                tmp_out.unlink()
             raise RuntimeError(f"OCCT STEPControl_Writer AP242 failed writing {out} (status={status})")
+        os.replace(tmp_out, out)
         return out
 
     # ------------------------------------------------------------------
@@ -821,7 +886,10 @@ class BRepKernel:
 
         bbox = Bnd_Box()
         BRepBndLib.AddOptimal_s(shape, bbox, False, False)
-        xmin, ymin, zmin, xmax, ymax, zmax = bbox.Get()
+        if bbox.IsVoid():
+            xmin = ymin = zmin = xmax = ymax = zmax = 0.0
+        else:
+            xmin, ymin, zmin, xmax, ymax, zmax = bbox.Get()
 
         fmap = _map_faces(shape)
         emap = _map_edges(shape)
@@ -1064,13 +1132,32 @@ class BRepKernel:
         edge_metadata: dict[int, dict[str, Any]],
     ) -> tuple[TopoDS_Shape, list[PortInheritanceRecord], list[PortDatum], str]:
         """Execute one whitelisted in-place B-Rep modifier and inherit all existing Ports via OCCT Modified/Generated."""
+        new_shape, records, updated_ports, diag_msg, _ = self.apply_modifier_with_features(
+            shape, op, ports, face_metadata, edge_metadata
+        )
+        return new_shape, records, updated_ports, diag_msg
+
+    def apply_modifier_with_features(
+        self,
+        shape: TopoDS_Shape,
+        op: ModifierOp,
+        ports: list[PortDatum],
+        face_metadata: dict[int, dict[str, Any]],
+        edge_metadata: dict[int, dict[str, Any]],
+        *,
+        part_name: str = "Part",
+    ) -> tuple[TopoDS_Shape, list[PortInheritanceRecord], list[PortDatum], str, ExtractedFeatures]:
+        """Execute one modifier, inherit Ports via OCCT Modified/Generated, and return extracted features once."""
         old_fmap = _map_faces(shape)
         old_emap = _map_edges(shape)
 
         bbox = Bnd_Box()
         BRepBndLib.AddOptimal_s(shape, bbox, False, False)
-        xmin, ymin, zmin, xmax, ymax, zmax = bbox.Get()
-        diag = math.sqrt((xmax - xmin) ** 2 + (ymax - ymin) ** 2 + (zmax - zmin) ** 2)
+        if bbox.IsVoid():
+            diag = 100.0
+        else:
+            xmin, ymin, zmin, xmax, ymax, zmax = bbox.Get()
+            diag = math.sqrt((xmax - xmin) ** 2 + (ymax - ymin) ** 2 + (zmax - zmin) ** 2)
         through_depth = max(diag + 20.0, 100.0)
 
         maker: BRepBuilderAPI_MakeShape | None = None
@@ -1081,6 +1168,10 @@ class BRepKernel:
         if isinstance(op, HolePatternOp):
             if not op.positions_2d_mm:
                 raise ValueError("HolePatternOp requires at least one 2D hole position")
+            if float(op.diameter_mm) <= 0.0:
+                raise ValueError(f"HolePatternOp diameter_mm must be > 0, got {op.diameter_mm}")
+            if op.depth_mm is not None and float(op.depth_mm) <= 0.0:
+                raise ValueError(f"HolePatternOp depth_mm must be > 0, got {op.depth_mm}")
             origin, x_ax, y_ax, z_ax = self._resolve_op_frame(
                 op.target_port_uuid, op.target_face_fingerprint, op.origin_mm, op.x_axis, op.z_axis, ports, face_metadata
             )
@@ -1116,6 +1207,12 @@ class BRepKernel:
             diag_msg = f"Drilled {len(op.positions_2d_mm)}x {op.hole_kind} Ø{op.diameter_mm:g}mm holes"
 
         elif isinstance(op, CutoutSlotOp):
+            if float(op.width_mm) <= 0.0 or float(op.length_mm) <= 0.0:
+                raise ValueError(
+                    f"CutoutSlotOp width_mm and length_mm must be > 0, got {op.width_mm}x{op.length_mm}"
+                )
+            if op.depth_mm is not None and float(op.depth_mm) <= 0.0:
+                raise ValueError(f"CutoutSlotOp depth_mm must be > 0, got {op.depth_mm}")
             origin, x_ax, y_ax, z_ax = self._resolve_op_frame(
                 op.target_port_uuid, op.target_face_fingerprint, op.origin_mm, op.x_axis, op.z_axis, ports, face_metadata
             )
@@ -1149,6 +1246,8 @@ class BRepKernel:
             diag_msg = f"Cut {op.shape} ({op.width_mm:g}x{op.length_mm:g}mm)"
 
         elif isinstance(op, ChamferFilletOp):
+            if float(op.size_mm) <= 0.0:
+                raise ValueError(f"ChamferFilletOp size_mm must be > 0, got {op.size_mm}")
             selected_edge_ids = self._resolve_target_edges(op, ports, edge_metadata)
             if not selected_edge_ids:
                 raise ValueError("ChamferFilletOp could not resolve any matching B-Rep edges")
@@ -1177,7 +1276,8 @@ class BRepKernel:
 
         elif isinstance(op, FaceOffsetOp):
             if abs(float(op.offset_mm)) < 1e-5:
-                return shape, [], ports, "Zero offset — no geometry change"
+                feats = self.extract_features(shape, part_name=part_name)
+                return shape, [], ports, "Zero offset — no geometry change", feats
             fid = self._resolve_target_face_id(op, ports, face_metadata)
             if fid is None or not (1 <= fid <= old_fmap.Extent()):
                 raise ValueError("FaceOffsetOp could not locate target planar face")
@@ -1197,8 +1297,14 @@ class BRepKernel:
                 maker = fuse
                 new_shape = fuse.Shape()
             else:
-                # Trim inward: extrude face inward slightly past boundary and cut
-                prism = BRepPrimAPI_MakePrism(face, gp_Vec(*shift.tolist())).Shape()
+                # Trim inward: lift face slightly outward (+0.1mm) before sweeping inward so
+                # the cutting tool cleanly clears the original boundary plane with zero coplanar slivers!
+                lead_in = normal * 0.1
+                start_trsf = gp_Trsf()
+                start_trsf.SetTranslation(gp_Vec(*lead_in.tolist()))
+                lifted_face = BRepBuilderAPI_Transform(face, start_trsf, True).Shape()
+                cut_vec = normal * (float(op.offset_mm) - 0.1)
+                prism = BRepPrimAPI_MakePrism(lifted_face, gp_Vec(*cut_vec.tolist())).Shape()
                 cut = BRepAlgoAPI_Cut(shape, prism)
                 cut.Build()
                 if not cut.IsDone():
@@ -1229,7 +1335,7 @@ class BRepKernel:
             diag_msg += " [BRepCheck warning]"
 
         # Zero-TNP Port Inheritance using OCCT Modified() / Generated() + Geometric Fingerprint fallback
-        new_features = self.extract_features(new_shape)
+        new_features = self.extract_features(new_shape, part_name=part_name)
         new_fmap = _map_faces(new_shape)
         inheritance_records, updated_ports = self._inherit_ports(
             old_fmap=old_fmap,
@@ -1239,7 +1345,7 @@ class BRepKernel:
             new_face_metadata=new_features.face_metadata,
             face_shift_for_port=face_shift_for_port,
         )
-        return new_shape, inheritance_records, updated_ports, diag_msg
+        return new_shape, inheritance_records, updated_ports, diag_msg, new_features
 
     def _resolve_op_frame(
         self,
