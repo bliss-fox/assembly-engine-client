@@ -1,0 +1,36 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "assembly-engine"
+version = "0.1.0"
+description = "Local-first real mechanical assembly and physics verification microkernel (L0-L4)"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "cadquery-ocp>=7.9.0,<7.10.0",
+    "numpy>=2.0.0",
+    "scipy>=1.14.0",
+    "python-fcl>=0.7.0",
+    "warp-lang>=1.6.0",
+    "usd-core>=24.0",
+    "websockets>=14.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+]
+
+[project.scripts]
+asm-engine-server = "assembly_engine.ipc.server:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["packages/engine/src/assembly_engine"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["packages/engine/src"]
+asyncio_default_fixture_loop_scope = "function"

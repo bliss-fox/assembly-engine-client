@@ -1,0 +1,9 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Default capability for Assembly Engine Client main workbench window",
+  "windows": ["main"],
+  "permissions": [
+    "core:default"
+  ]
+}
