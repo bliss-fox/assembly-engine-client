@@ -78,6 +78,7 @@ if(ASM_KERNEL_WITH_CHRONO)
 endif()
 
 if(MSVC)
+    target_compile_definitions(asm_kernel PRIVATE NOMINMAX)
     target_compile_options(asm_kernel PRIVATE /W4 /O2 /EHsc /bigobj)
 else()
     target_compile_options(asm_kernel PRIVATE -Wall -Wextra -O3)

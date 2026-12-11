@@ -120,15 +120,28 @@ fn resolve_python_executable() -> PathBuf {
     if let Ok(explicit) = std::env::var("ASM_ENGINE_PYTHON") {
         return PathBuf::from(explicit);
     }
-    // Check workspace-local hermetic Python 3.12 virtualenv
-    let candidates = [
-        PathBuf::from("../../.venv/Scripts/python.exe"),
-        PathBuf::from(".venv/Scripts/python.exe"),
-        PathBuf::from("runtime/python/python.exe"),
-    ];
-    for c in candidates {
-        if c.exists() {
-            return c;
+    // Check relative to current working directory AND ancestor directories of the executable
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        roots.push(cwd);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cur = exe.parent().map(|p| p.to_path_buf());
+        for _ in 0..6 {
+            if let Some(dir) = cur {
+                roots.push(dir.clone());
+                cur = dir.parent().map(|p| p.to_path_buf());
+            } else {
+                break;
+            }
+        }
+    }
+    for root in roots {
+        for rel in ["runtime/python/python.exe", ".venv/Scripts/python.exe"] {
+            let cand = root.join(rel);
+            if cand.exists() {
+                return cand;
+            }
         }
     }
     PathBuf::from("python")

@@ -76,16 +76,36 @@ def main() -> int:
     except Exception as exc:
         report["gpu"]["error"] = str(exc)
 
+    # Also probe VS 2022 Build Tools via vswhere when running outside vcvars64 prompt
+    from pathlib import Path
+    vswhere = Path(r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe")
+    vs_buildtools_found = False
+    if vswhere.exists():
+        try:
+            vs_path = subprocess.check_output(
+                [str(vswhere), "-products", "*", "-property", "installationPath"],
+                text=True,
+                timeout=5,
+            ).strip()
+            if vs_path and (Path(vs_path) / "VC" / "Tools" / "MSVC").exists():
+                vs_buildtools_found = True
+                report["toolchains"]["msvc_buildtools"] = {"installed": True, "path": vs_path}
+        except Exception:
+            pass
+
     dev_ready = all(
         report["runtime_stack"][k]["installed"]
         for k in ("occt_ocp", "numpy", "scipy", "python_fcl", "warp_lang", "openusd_pxr")
     ) and report["toolchains"]["node"]["installed"]
 
-    native_cpp_ready = (
+    native_cpp_ready = vs_buildtools_found or (
         report["toolchains"]["cmake"]["installed"]
         and report["toolchains"]["msvc_cl"]["installed"]
     )
-    tauri_release_ready = report["toolchains"]["cargo"]["installed"] and report["toolchains"]["rustc"]["installed"]
+    tauri_release_ready = (
+        report["toolchains"]["cargo"]["installed"]
+        or (Path.home() / ".cargo" / "bin" / "cargo.exe").exists()
+    )
 
     report["summary"] = {
         "local_dev_workbench_ready": dev_ready,
